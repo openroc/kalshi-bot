@@ -1,0 +1,437 @@
+"""
+Command line entry point.
+
+    python -m k15m.main --mode live          # the real thing
+    python -m k15m.main --mode paper         # live feeds, alerts only printed
+    python -m k15m.main --mode replay --replay logs/session.jsonl
+    python -m k15m.main --mode demo          # write a synthetic session file
+    python -m k15m.main --mode probe         # diagnose the feeds
+
+The bot only reads market data and sends Telegram messages.  There is no
+trading code path anywhere in this project.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from .config import Config
+from .engine import Engine
+from .kalshi import KalshiClient, KalshiStream, MarketBook, ContractManager
+from .logbook import Logbook
+from .macro import ComexProvider, DxyProvider, EconomicCalendar
+from .pyth import PythFeed
+from .replay import Recorder, ReplayDriver, load_events, synthesize_session
+from .settings_store import FILTER_ALIASES, SETUP_ALIASES, SETTING_ALIASES, SettingsStore
+
+log = logging.getLogger("k15m.main")
+
+try:  # optional dependency, only needed for the .env file
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except Exception:  # noqa: BLE001
+    pass
+
+
+# ------------------------------------------------------------------ helpers
+def _setup_logging(level: str) -> None:
+    logging.basicConfig(
+        level=getattr(logging, level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    logging.getLogger("websockets").setLevel(logging.WARNING)
+    logging.getLogger("aiohttp").setLevel(logging.WARNING)
+
+
+def _chat_ids() -> set:
+    ids = set()
+    for env_name in ("TELEGRAM_CHAT_ID", "TELEGRAM_EXTRA_CHAT_IDS"):
+        raw = os.getenv(env_name, "")
+        for part in str(raw).replace(";", ",").split(","):
+            part = part.strip()
+            if part:
+                try:
+                    ids.add(int(part))
+                except ValueError:
+                    log.warning("ignoring non-numeric chat id %r in %s", part, env_name)
+    return ids
+
+
+def _make_telegram(config: Config, dry_run: bool):
+    if dry_run:
+        return None
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token:
+        log.warning("TELEGRAM_BOT_TOKEN is not set - alerts will only be logged locally")
+        return None
+    ids = _chat_ids()
+    if not ids:
+        log.warning("TELEGRAM_CHAT_ID is not set - alerts will only be logged locally")
+        return None
+    from .telegram import TelegramClient
+
+    return TelegramClient(
+        token=token,
+        chat_ids=ids,
+        parse_mode=str(config.get("telegram.parse_mode", "HTML")),
+        enabled=bool(config.get("telegram.enabled", True)),
+    )
+
+
+# ------------------------------------------------------------- telegram cmds
+def build_command_handler(engine: Engine, config: Config, settings: SettingsStore, logbook: Logbook):
+    """Build the async handler for the Telegram commands (owner chat only)."""
+
+    async def handler(args: List[str], ctx: Dict[str, Any]) -> None:
+        command = ctx.get("command", "")
+        chat_id = ctx.get("chat_id")
+        tg = engine.telegram
+        if tg is None:
+            return
+
+        async def reply(text: str) -> None:
+            await tg.send(text, chat_id=chat_id)
+
+        if command == "/status":
+            lines = engine.status_lines()
+            await reply("<b>Status</b>\n" + "\n".join(lines))
+            return
+
+        if command == "/help":
+            await reply(
+                "<b>Commands</b>\n"
+                "/status - setups, filters and current numbers\n"
+                "/toggle &lt;asset&gt; &lt;setup|filter&gt; &lt;on|off&gt;\n"
+                "/set &lt;asset&gt; &lt;setting&gt; &lt;value&gt;\n"
+                "/pause - stop all alerts\n"
+                "/resume - start alerts again\n"
+                "/alerts - last alerts from the journal\n\n"
+                f"Assets: {', '.join(engine.assets)}\n"
+                f"Setups: {', '.join(SETUP_ALIASES.values())}\n"
+                f"Filters: {', '.join(FILTER_ALIASES.values())}\n"
+                f"Settings: {', '.join(sorted(SETTING_ALIASES))}"
+            )
+            return
+
+        if command == "/pause":
+            settings.set_paused(True)
+            await reply("⏸ Alerts paused. Use /resume to start again.")
+            return
+
+        if command == "/resume":
+            settings.set_paused(False)
+            await reply("▶️ Alerts resumed.")
+            return
+
+        if command == "/alerts":
+            rows = logbook.recent(8)
+            if not rows:
+                await reply("No alerts yet.")
+                return
+            lines = []
+            for row in rows:
+                lines.append(
+                    f"{row.get('alert_ts_iso', '')} {row.get('asset', '')}/{row.get('setup', '')} "
+                    f"{row.get('direction', '')} {row.get('entry_ask_cents', '')}c "
+                    f"-> {row.get('outcome', '') or 'open'}"
+                )
+            await reply("<b>Recent alerts</b>\n" + "\n".join(lines))
+            return
+
+        if command == "/toggle":
+            if len(args) < 3:
+                await reply("Usage: /toggle &lt;asset&gt; &lt;setup|filter&gt; &lt;on|off&gt;")
+                return
+            asset = args[0].lower()
+            what = args[1].lower()
+            state = args[2].lower()
+            if state not in ("on", "off"):
+                await reply("The state must be 'on' or 'off'.")
+                return
+            enabled = state == "on"
+            if what in SETUP_ALIASES:
+                setup = SETUP_ALIASES[what]
+                if asset not in engine.assets:
+                    await reply(f"Unknown asset '{asset}'. Known: {', '.join(engine.assets)}")
+                    return
+                settings.set_setup_state(asset, setup, enabled)
+                await reply(f"{asset} · {setup} is now {'ON' if enabled else 'OFF'}.")
+                return
+            if what in FILTER_ALIASES:
+                name = FILTER_ALIASES[what]
+                settings.set_filter_state(name, enabled)
+                await reply(f"Filter {name} is now {'ON' if enabled else 'OFF'}.")
+                return
+            await reply(f"Unknown setup/filter '{what}'.")
+            return
+
+        if command == "/set":
+            if len(args) < 3:
+                await reply("Usage: /set &lt;asset&gt; &lt;setting&gt; &lt;value&gt;\n"
+                            f"Settings: {', '.join(sorted(SETTING_ALIASES))}")
+                return
+            asset = args[0].lower()
+            alias = args[1].lower()
+            raw = args[2]
+            if asset not in engine.assets:
+                await reply(f"Unknown asset '{asset}'. Known: {', '.join(engine.assets)}")
+                return
+            if alias not in SETTING_ALIASES:
+                await reply(f"Unknown setting '{alias}'.\nSettings: {', '.join(sorted(SETTING_ALIASES))}")
+                return
+            try:
+                value: Any = float(raw) if ("." in raw or "e" in raw.lower()) else int(raw)
+            except ValueError:
+                await reply(f"'{raw}' is not a number.")
+                return
+            settings.set_value(asset, alias, value)
+            await reply(f"{asset} · {alias} = {value} (saved).")
+            return
+
+        await reply("Unknown command. Try /help.")
+
+    return handler
+
+
+# ------------------------------------------------------------------- live
+async def run_live(args: argparse.Namespace) -> int:
+    import aiohttp
+
+    settings = SettingsStore(args.settings)
+    config = Config.load(args.config, settings=settings)
+    logbook = Logbook(args.logbook)
+    telegram = _make_telegram(config, args.dry_run)
+    dry_run = args.dry_run or args.mode == "paper"
+
+    engine = Engine(
+        config=config,
+        settings=settings,
+        telegram=telegram,
+        logbook=logbook,
+        dry_run=dry_run,
+    )
+
+    recorder = Recorder(args.record) if args.record else None
+
+    async with aiohttp.ClientSession() as session:
+        # ---------------- Pyth feeds ---------------------------------
+        feeds: Dict[str, PythFeed] = {}
+        pyth_cfg = config.section("pyth")
+        transport = str(pyth_cfg.get("transport", "lazer_ws"))
+        api_key = os.getenv("PYTH_API_KEY") or pyth_cfg.get("api_key")
+        for asset in engine.assets:
+            asset_cfg = config.asset(asset)
+            feed = PythFeed(
+                asset=asset,
+                pyth_cfg=asset_cfg.get("pyth", {}) or {},
+                rest_base=str(pyth_cfg.get("hermes_rest", "https://hermes.pyth.network/v2")),
+                stale_after_s=float(pyth_cfg.get("stale_after_s", 90)),
+                rest_poll_interval_s=float(pyth_cfg.get("rest_poll_interval_s", 5)),
+                transport=transport,
+                api_key=api_key,
+                on_price=(lambda a, ts, price: recorder.pyth(a, ts, price)) if recorder else None,
+                history_file=str(Path(args.data_dir) / f"price_{asset}.csv"),
+            )
+            feeds[asset] = feed
+            engine.series[asset] = feed.series
+            await feed.start(session)
+        engine.feeds = feeds
+
+        # ---------------- Kalshi -------------------------------------
+        kalshi_cfg = config.section("kalshi")
+        client = KalshiClient(kalshi_cfg, session)
+        book = MarketBook()
+        stream = KalshiStream(client, book)
+        managers: Dict[str, ContractManager] = {}
+        for asset in engine.assets:
+            manager = ContractManager(
+                asset=asset,
+                series_ticker=str(config.asset(asset).get("kalshi_series", "")),
+                client=client,
+                book=book,
+                poll_interval_s=float(kalshi_cfg.get("poll_interval_s", 3)),
+                discovery_interval_s=float(kalshi_cfg.get("discovery_interval_s", 20)),
+            )
+            managers[asset] = manager
+            await manager.start()
+        await stream.start()
+
+        # ---------------- macro providers ----------------------------
+        macro: Dict[str, Any] = {}
+        if config.filter_enabled("dxy") or config.get("filters.dxy.enabled"):
+            macro["dxy"] = DxyProvider(config.filter_cfg("dxy"), session)
+        if config.get("news_calendar.enabled"):
+            macro["calendar"] = EconomicCalendar(config.get("news_calendar", {}), session)
+        if config.get("comex.enabled"):
+            macro["comex"] = ComexProvider(config.get("comex", {}), session)
+        engine.macro = macro
+
+        # ---------------- telegram commands --------------------------
+        if telegram:
+            await telegram.start_polling(build_command_handler(engine, config, settings, logbook))
+            if not dry_run:
+                await telegram.send(
+                    "🟢 <b>kalshi15m-alerts is online.</b>\n"
+                    "Alerts only - the bot never places trades.\n"
+                    "/status for the current setup, /help for commands."
+                )
+
+        # ---------------- main loop ----------------------------------
+        interval = float(config.get("loop_interval_s", 1.0))
+        last_macro = 0.0
+        log.info("running in %s mode (interval %.1fs)", "paper" if dry_run else "live", interval)
+        try:
+            while True:
+                now = time.time()
+                for asset, manager in managers.items():
+                    if manager.current:
+                        engine.set_contract(asset, manager.current)
+                tickers = {m.ticker for m in managers.values() if m.current}
+                if tickers:
+                    stream.set_subscriptions(tickers)
+
+                await engine.tick(now)
+                await engine.check_open_alerts(now)
+                await engine.check_health(now)
+
+                if macro and (now - last_macro) > 60:
+                    last_macro = now
+                    for name, provider in macro.items():
+                        try:
+                            await provider.refresh()
+                        except Exception as exc:  # noqa: BLE001
+                            log.debug("macro refresh %s failed: %s", name, exc)
+
+                await asyncio.sleep(interval)
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            log.info("shutting down")
+        finally:
+            for manager in managers.values():
+                await manager.stop()
+            await stream.stop()
+            for feed in feeds.values():
+                await feed.stop()
+            if telegram:
+                await telegram.close()
+            if recorder:
+                recorder.close()
+    return 0
+
+
+# ----------------------------------------------------------------- replay
+async def run_replay(args: argparse.Namespace) -> int:
+    settings = SettingsStore(args.settings)
+    config = Config.load(args.config, settings=settings)
+    logbook = Logbook(args.logbook)
+
+    class _Printer:
+        async def send(self, text: str, chat_id: Optional[int] = None) -> bool:
+            print(text)
+            print("-" * 60)
+            return True
+
+    engine = Engine(
+        config=config,
+        settings=settings,
+        telegram=_Printer(),
+        logbook=logbook,
+        dry_run=False,
+    )
+    events = load_events(args.replay)
+    log.info("replaying %d events from %s", len(events), args.replay)
+    driver = ReplayDriver(engine, events)
+    fired = await driver.run()
+    log.info("replay finished: %d alerts", len(fired))
+    print(f"\nreplay finished: {len(fired)} alerts, journal at {logbook.path}")
+    return 0
+
+
+# ------------------------------------------------------------------- demo
+def run_demo(args: argparse.Namespace) -> int:
+    path = Path(args.replay or "logs/demo_session.jsonl")
+    synthesize_session(path, windows=args.windows)
+    print(f"wrote a synthetic session to {path}")
+    print(f"replay it with:  python -m k15m.main --mode replay --replay {path}")
+    return 0
+
+
+# ------------------------------------------------------------------ probe
+async def _probe(args: argparse.Namespace) -> int:
+    """Print what each feed returns - used to debug connectivity."""
+    import aiohttp
+
+    config = Config.load(args.config, settings=None)
+    async with aiohttp.ClientSession() as session:
+        for asset in config.asset_names:
+            pyth_cfg = config.section("pyth")
+            feed = PythFeed(
+                asset=asset,
+                pyth_cfg=config.asset(asset).get("pyth", {}) or {},
+                rest_base=str(pyth_cfg.get("hermes_rest", "https://hermes.pyth.network/v2")),
+                transport=str(pyth_cfg.get("transport", "lazer_ws")),
+                api_key=os.getenv("PYTH_API_KEY"),
+            )
+            meta = await feed.resolve_meta(session)
+            print(f"[{asset}] pyth meta: {meta.symbol if meta else None} "
+                  f"hermes={meta.hermes_id[:16] if meta else '-'} "
+                  f"lazer={meta.lazer_id if meta else '-'} expo={meta.exponent if meta else '-'}")
+
+        client = KalshiClient(config.section("kalshi"), session)
+        for asset in config.asset_names:
+            series = str(config.asset(asset).get("kalshi_series", ""))
+            markets = await client.get_markets(series, status="open", limit=5)
+            print(f"[{asset}] kalshi {series}: {len(markets)} open markets")
+            for market in markets[:5]:
+                print("   ", market.get("ticker"), "|", market.get("title"), "|",
+                      "yes_bid", market.get("yes_bid"), "yes_ask", market.get("yes_ask"),
+                      "| close", market.get("close_time"))
+    return 0
+
+
+# ------------------------------------------------------------------- main
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Kalshi 15-minute metals alert bot (alerts only).")
+    parser.add_argument("--mode", default="live",
+                        choices=["live", "paper", "replay", "demo", "probe"],
+                        help="live = real feeds, paper = real feeds but no Telegram, "
+                             "replay = recorded file, demo = write a synthetic session, "
+                             "probe = print feed diagnostics")
+    parser.add_argument("--config", default="config.yaml", help="path to config.yaml")
+    parser.add_argument("--settings", default="data/settings.json", help="path to the runtime settings file")
+    parser.add_argument("--logbook", default="logs/alerts.csv", help="path of the CSV alert journal")
+    parser.add_argument("--replay", default=None, help="session file to replay (or to write in demo mode)")
+    parser.add_argument("--record", default=None, help="write the raw feed to this JSONL file while running")
+    parser.add_argument("--data-dir", default="data", help="folder for price history and settings")
+    parser.add_argument("--dry-run", action="store_true", help="never send Telegram messages")
+    parser.add_argument("--windows", type=int, default=3, help="number of windows in demo mode")
+    parser.add_argument("--log-level", default="INFO")
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    _setup_logging(args.log_level)
+
+    if args.mode == "demo":
+        return run_demo(args)
+    if args.mode == "probe":
+        return asyncio.run(_probe(args))
+    if args.mode == "replay":
+        if not args.replay:
+            print("--replay FILE is required in replay mode", file=sys.stderr)
+            return 2
+        return asyncio.run(run_replay(args))
+    return asyncio.run(run_live(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,7 @@
+# Kalshi 15-minute metals alert bot -- runtime dependencies
+aiohttp>=3.9,<4
+websockets>=12.0
+PyYAML>=6.0
+python-dotenv>=1.0
+cryptography>=42.0   # only needed if you use Kalshi RSA key login (optional)
+pytest>=8.0          # dev only

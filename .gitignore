@@ -1,0 +1,11 @@
+# Logs, data and secrets are never committed.
+.venv/
+venv/
+__pycache__/
+*.pyc
+.env
+data/
+logs/
+*.session
+*.pid
+.pytest_cache/

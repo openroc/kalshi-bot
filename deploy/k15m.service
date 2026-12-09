@@ -1,0 +1,19 @@
+[Unit]
+Description=kalshi15m-alerts (Kalshi 15-minute metals alert bot)
+Documentation=https://github.com/your-name/kalshi15m-alerts
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/kalshi15m-alerts
+EnvironmentFile=/home/ubuntu/kalshi15m-alerts/.env
+ExecStart=/home/ubuntu/kalshi15m-alerts/.venv/bin/python -m k15m.main --mode live --config /home/ubuntu/kalshi15m-alerts/config.yaml
+Restart=always
+RestartSec=10
+StandardOutput=append:/home/ubuntu/kalshi15m-alerts/logs/bot.log
+StandardError=append:/home/ubuntu/kalshi15m-alerts/logs/bot.log
+
+[Install]
+WantedBy=multi-user.target

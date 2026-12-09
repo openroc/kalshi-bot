@@ -1,0 +1,127 @@
+"""
+CSV journal of every alert.
+
+One row per alert.  The row is created when the alert fires and updated
+later when the take-profit is hit and/or the contract settles, so the file
+always holds the full life cycle:
+
+    alert_ts, asset, setup, ticker, target_price, direction, entry_ask_cents,
+    max_entry_cents, tp_cents, tp_target_cents, price_at_alert, minutes_left,
+    filters, odds_at_alert, odds_at_tp, odds_at_expiry, settlement_price,
+    outcome, pnl_cents, notes
+"""
+
+from __future__ import annotations
+
+import csv
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+HEADERS = [
+    "alert_ts",
+    "alert_ts_iso",
+    "asset",
+    "setup",
+    "ticker",
+    "target_price",
+    "direction",
+    "entry_ask_cents",
+    "max_entry_cents",
+    "tp_cents",
+    "tp_target_cents",
+    "price_at_alert",
+    "minutes_left",
+    "filters",
+    "odds_at_alert",
+    "odds_at_tp",
+    "odds_at_expiry",
+    "settlement_price",
+    "outcome",
+    "pnl_cents",
+    "notes",
+]
+
+
+class Logbook:
+    """Append-only CSV journal with in-place updates of alert rows."""
+
+    def __init__(self, path: str | os.PathLike = "logs/alerts.csv") -> None:
+        self.path = Path(path)
+        self._lock = threading.RLock()
+        self._row_index: Dict[str, int] = {}   # alert_id -> row number
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.path.exists():
+            with self.path.open("w", newline="", encoding="utf-8") as fh:
+                csv.writer(fh).writerow(HEADERS)
+        else:
+            self._load_index()
+
+    def _load_index(self) -> None:
+        """Rebuild the alert-id -> row index from an existing journal."""
+        try:
+            with self.path.open("r", newline="", encoding="utf-8") as fh:
+                reader = csv.DictReader(fh)
+                for index, row in enumerate(reader, start=2):  # header is row 1
+                    ticker = row.get("ticker", "")
+                    ts = row.get("alert_ts", "")
+                    setup = row.get("setup", "")
+                    if ticker and ts:
+                        self._row_index[f"{ticker}|{ts}|{setup}"] = index
+        except OSError:
+            return
+
+    # ------------------------------------------------------------- write
+    def add_alert(self, alert: Dict[str, Any]) -> None:
+        row = {key: alert.get(key, "") for key in HEADERS}
+        row["alert_ts_iso"] = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(float(alert.get("alert_ts", time.time()))))
+        with self._lock:
+            with self.path.open("a", newline="", encoding="utf-8") as fh:
+                writer = csv.DictWriter(fh, fieldnames=HEADERS)
+                writer.writerow(row)
+            key = f"{alert.get('ticker','')}|{alert.get('alert_ts','')}|{alert.get('setup','')}"
+            # Row number of the row we just wrote.
+            self._row_index[key] = self._last_row_number()
+
+    def update_alert(self, alert: Dict[str, Any], updates: Dict[str, Any]) -> None:
+        """Update fields of an existing row (TP hit, settlement, outcome...)."""
+        key = f"{alert.get('ticker','')}|{alert.get('alert_ts','')}|{alert.get('setup','')}"
+        with self._lock:
+            row_number = self._row_index.get(key)
+            if row_number is None:
+                return
+            try:
+                with self.path.open("r", newline="", encoding="utf-8") as fh:
+                    rows = list(csv.reader(fh))
+            except OSError:
+                return
+            if row_number - 1 >= len(rows):
+                return
+            header = rows[0]
+            row = rows[row_number - 1]
+            for name, value in updates.items():
+                if name in header:
+                    row[header.index(name)] = "" if value is None else str(value)
+            rows[row_number - 1] = row
+            tmp = self.path.with_suffix(".csv.tmp")
+            with tmp.open("w", newline="", encoding="utf-8") as fh:
+                csv.writer(fh).writerows(rows)
+            os.replace(tmp, self.path)
+
+    def _last_row_number(self) -> int:
+        try:
+            with self.path.open("r", newline="", encoding="utf-8") as fh:
+                return max(1, sum(1 for _ in fh))
+        except OSError:
+            return 2
+
+    # -------------------------------------------------------------- read
+    def recent(self, limit: int = 10) -> List[Dict[str, str]]:
+        try:
+            with self.path.open("r", newline="", encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+        except OSError:
+            return []
+        return rows[-limit:][::-1]

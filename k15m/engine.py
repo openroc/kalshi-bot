@@ -1,0 +1,655 @@
+"""
+The alert engine.
+
+This module owns the *decision logic* and is completely free of I/O, so the
+same code path runs in three situations:
+
+    live mode      real Pyth + Kalshi feeds
+    paper mode     live feeds, but alerts are only printed/journaled
+    replay mode    a recorded feed file, no network at all
+
+The engine never talks to a trading endpoint.  It only reads prices/odds and
+sends Telegram messages.
+
+Per evaluation tick (default: every second) the engine:
+
+    1. checks the global pause flag and the trading-hours window
+    2. checks feed health (stale/disconnected -> one Telegram health message)
+    3. evaluates every enabled setup for every asset
+    4. applies the enabled filters (all of them must agree)
+    5. applies cooldowns (one alert per setup per contract window)
+    6. sends the Telegram alert and journals it to the CSV log
+    7. watches open alerts for their take-profit level and settlement
+"""
+
+from __future__ import annotations
+
+import html
+import logging
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
+
+from .config import Config
+from .filters import FilterInputs, evaluate_all
+from .indicators import PriceSeries, correlation, trend_from_bars
+from .kalshi import Contract
+from .logbook import Logbook
+from .settings_store import SETTING_ALIASES
+from .setups import EVALUATORS, Candidate, OddsHistory, SetupContext
+
+log = logging.getLogger("k15m.engine")
+
+SETUP_LABELS = {
+    "dip": "Setup A - Dip Reversal",
+    "momentum": "Setup B - Momentum Scalp",
+    "fade": "Setup C - Overreaction Fade",
+}
+
+# parameter name -> friendly alias (reverse of settings_store.SETTING_ALIASES)
+_PARAM_TO_ALIAS: Dict[Tuple[str, str], str] = {
+    (setup, param): alias for alias, (setup, param) in SETTING_ALIASES.items()
+}
+
+
+def _hhmm(text: str) -> int:
+    """'23:59' -> 1439 minutes after midnight."""
+    try:
+        hours, minutes = str(text).split(":")
+        return int(hours) * 60 + int(minutes)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+@dataclass
+class ActiveAlert:
+    """An alert we sent and are still watching (TP / settlement)."""
+
+    key: str
+    asset: str
+    setup: str
+    ticker: str
+    direction: str
+    entry_ask: int
+    max_entry: int
+    tp_cents: int
+    tp_target: Optional[int]
+    target_price: Optional[float]
+    close_time: float
+    alerted_ts: float
+    minutes_left: Optional[float] = None
+    tp_hit: bool = False
+    settled: bool = False
+    outcome: str = ""
+    pnl_cents: Optional[float] = None
+    notes: str = ""
+
+
+class Engine:
+    """
+    Stateless-with-respect-to-the-network alert engine.
+
+    Feeds are injected so the engine can be tested offline.  ``contracts`` and
+    ``series`` are plain dictionaries the owner of the engine keeps up to date
+    (live mode refreshes them from the Kalshi/Pyth clients, replay mode
+    fills them from a recorded file).
+    """
+
+    def __init__(
+        self,
+        config: Config,
+        settings=None,
+        telegram=None,
+        logbook: Optional[Logbook] = None,
+        contracts: Optional[Dict[str, Contract]] = None,
+        series: Optional[Dict[str, PriceSeries]] = None,
+        macro: Optional[Dict[str, Any]] = None,
+        feeds: Optional[Dict[str, Any]] = None,
+        dry_run: bool = False,
+        clock=time.time,
+    ) -> None:
+        self.config = config
+        self.settings = settings
+        # The config resolves runtime overrides through its own store, so make
+        # sure both point at the same object.
+        if settings is not None:
+            config.settings = settings
+        self.telegram = telegram
+        self.logbook = logbook
+        self.contracts: Dict[str, Contract] = contracts if contracts is not None else {}
+        # Every contract we have seen, so an alert can still be settled after
+        # the bot has rolled over to the next 15-minute window.
+        self._contract_by_ticker: Dict[str, Contract] = {}
+        self.series: Dict[str, PriceSeries] = series if series is not None else {}
+        self.macro: Dict[str, Any] = macro or {}
+        self.feeds: Dict[str, Any] = feeds if feeds is not None else {}
+        self.dry_run = dry_run
+        self.clock = clock
+
+        # Odds history per asset (used by the momentum setup).
+        self.odds: Dict[str, OddsHistory] = {
+            name: OddsHistory(window_s=600.0) for name in config.asset_names
+        }
+        # Cooldown bookkeeping.
+        self._fired_at: Dict[str, float] = {}          # asset|setup|ticker -> ts
+        self._asset_last_alert: Dict[str, float] = {}  # asset -> ts
+        self._asset_alert_times: Dict[str, List[float]] = {}
+        # Health messages are rate limited so a dead feed does not spam us.
+        self._health_state: Dict[str, str] = {}
+        self._health_last: Dict[str, float] = {}
+        # Open alerts, keyed like _fired_at.
+        self._active: Dict[str, ActiveAlert] = {}
+
+    # =================================================================
+    # helpers
+    # =================================================================
+    @property
+    def assets(self) -> List[str]:
+        return self.config.asset_names
+
+    def paused(self) -> bool:
+        return bool(self.settings.paused) if self.settings else False
+
+    def effective_settings(self, asset: str, setup: str) -> Dict[str, Any]:
+        """
+        Setup parameters with any runtime (Telegram) override applied.
+
+        ``/set gold max_entry 12`` changes ``dip.max_entry_cents`` without
+        touching config.yaml.
+        """
+        base = self.config.setup_cfg(asset, setup)
+        out: Dict[str, Any] = dict(base)
+        for param, value in base.items():
+            alias = _PARAM_TO_ALIAS.get((setup, param))
+            if alias:
+                override = self.config.setting(asset, alias)
+                if override is not None:
+                    out[param] = override
+        return out
+
+    def asset_label(self, asset: str) -> str:
+        return str(self.config.asset(asset).get("label", asset.upper()))
+
+    def set_contract(self, asset: str, contract: Optional[Contract]) -> None:
+        """
+        Point the engine at the contract that is live for this asset.
+
+        Old contracts are kept so their alerts can still be settled after the
+        rollover to the next window.
+        """
+        if contract is None:
+            return
+        self.contracts[asset] = contract
+        self._contract_by_ticker[contract.ticker] = contract
+
+    def in_trading_hours(self, asset: str, now: float) -> bool:
+        """True when the asset's trading window is open."""
+        cfg = self.config.asset(asset).get("trading_hours") or self.config.get("trading_hours") or {}
+        windows = cfg.get("windows") or []
+        if not windows:
+            return True
+        try:
+            tz = ZoneInfo(str(cfg.get("timezone", "UTC")))
+        except Exception:  # noqa: BLE001
+            tz = timezone.utc
+        dt = datetime.fromtimestamp(now, tz)
+        minutes_now = dt.hour * 60 + dt.minute
+        for window in windows:
+            days = window.get("days")
+            if days is not None and dt.weekday() not in list(days):
+                continue
+            start = _hhmm(window.get("start", "00:00"))
+            end = _hhmm(window.get("end", "23:59"))
+            if start <= end:
+                if start <= minutes_now <= end:
+                    return True
+            else:  # window wraps past midnight
+                if minutes_now >= start or minutes_now <= end:
+                    return True
+        return False
+
+    # =================================================================
+    # filters
+    # =================================================================
+    def _trend(self, asset: str, now: float) -> str:
+        cfg = self.config.filter_cfg("trend")
+        series = self.series.get(asset)
+        if series is None:
+            return "unknown"
+        timeframe = str(cfg.get("timeframe", "1h")).lower()
+        bucket = {"1h": 3600, "4h": 14400, "15m": 900, "5m": 300}.get(timeframe, 3600)
+        bars = series.bars(bucket, count=400, now=now)
+        return trend_from_bars(
+            bars,
+            int(cfg.get("fast_ema", 12)),
+            int(cfg.get("slow_ema", 26)),
+            float(cfg.get("flat_band_pct", 0.02)),
+        )
+
+    def _correlation(self, asset: str, now: float) -> Tuple[Optional[float], Optional[float]]:
+        """(correlation with the other metal, other metal's move in %)"""
+        cfg = self.config.filter_cfg("correlation")
+        lookback = float(cfg.get("lookback_minutes", 15))
+        others = [name for name in self.assets if name != asset]
+        for other in others:
+            a = self.series.get(asset)
+            b = self.series.get(other)
+            if a is None or b is None:
+                continue
+            corr = correlation(a, b, int(lookback), now)
+            move = b.pct_change(lookback * 60, now)
+            if corr is not None:
+                return corr, move
+        return None, None
+
+    def _dxy_direction(self) -> str:
+        provider = self.macro.get("dxy")
+        return getattr(provider, "direction", "unknown") if provider else "unknown"
+
+    def _news_block(self, now: float) -> Optional[str]:
+        """
+        Add-on 1: economic calendar.
+
+        Returns a reason string when alerts must be suppressed, otherwise None.
+        """
+        cfg = self.config.get("news_calendar", {}) or {}
+        if not cfg.get("enabled"):
+            return None
+        calendar = self.macro.get("calendar")
+        if calendar is None:
+            return None
+        events = calendar.active_events(now)
+        if not events:
+            return None
+        titles = ", ".join(e.title for e in events[:3])
+        if str(cfg.get("mode", "pause")).lower() == "pause":
+            return f"high-impact USD event nearby: {titles}"
+        return None  # "flag" mode: the alert is sent with a NEWS tag
+
+    def _comex_ok(self, asset: str) -> Tuple[bool, Optional[float]]:
+        """
+        Add-on 2: COMEX futures cross-check.
+
+        Returns (agrees, move_pct).  When the add-on is off, everything agrees.
+        """
+        cfg = self.config.get("comex", {}) or {}
+        if not cfg.get("enabled"):
+            return True, None
+        provider = self.macro.get("comex")
+        if provider is None:
+            return True, None
+        move = (getattr(provider, "moves", {}) or {}).get(asset)
+        if move is None:
+            return True, None  # no data -> do not block the signal
+        if not cfg.get("require_agreement", False):
+            return True, move
+        return abs(move) >= float(cfg.get("min_move_pct", 0.05)), move
+
+    # =================================================================
+    # cooldown
+    # =================================================================
+    def _cooldown_ok(self, asset: str, setup: str, ticker: str, now: float) -> bool:
+        """One alert per setup per contract window, plus risk limits."""
+        key = f"{asset}|{setup}|{ticker}"
+        if key in self._fired_at:
+            return False  # already alerted on this contract
+
+        risk = self.config.get("risk", {}) or {}
+        cooldown = float(risk.get("per_asset_cooldown_s", 0) or 0)
+        last = self._asset_last_alert.get(asset)
+        if cooldown and last is not None and (now - last) < cooldown:
+            return False
+
+        max_per_hour = int(risk.get("max_alerts_per_hour", 0) or 0)
+        if max_per_hour:
+            recent = [t for t in self._asset_alert_times.get(asset, []) if (now - t) <= 3600]
+            if len(recent) >= max_per_hour:
+                return False
+        return True
+
+    # =================================================================
+    # alert sending
+    # =================================================================
+    def format_alert(self, asset: str, candidate: Candidate, contract: Contract) -> str:
+        """The Telegram alert body (HTML parse mode)."""
+        label = self.asset_label(asset)
+        setup_label = SETUP_LABELS.get(candidate.setup, candidate.setup)
+        tp = candidate.tp_target
+        tp_text = f"Take profit: {tp}¢ (entry {candidate.entry_ask}¢)" if tp else "Take profit: hold to expiry"
+        reasons = "\n".join(f"• {html.escape(r)}" for r in candidate.reasons)
+        target = f"{contract.target_price:.4f}" if contract.target_price is not None else "n/a"
+        price = f"{candidate.price_at_alert:.4f}" if candidate.price_at_alert is not None else "n/a"
+        minutes = f"{candidate.minutes_left:.1f}" if candidate.minutes_left is not None else "n/a"
+        max_entry = candidate.max_entry
+        return (
+            f"<b>[{label}]</b> {setup_label}\n"
+            f"Ticker: <code>{contract.ticker}</code>\n"
+            f"Target price: {target}\n"
+            f"Direction: <b>Buy {candidate.direction}</b>\n"
+            f"Current ask: {candidate.entry_ask}¢ (max entry {max_entry}¢)\n"
+            f"{tp_text}\n"
+            f"Time left: {minutes} min\n"
+            f"Underlying: {price}\n"
+            f"{reasons}"
+        )
+
+    def format_tp_hit(self, alert: ActiveAlert, hit_ask: int) -> str:
+        label = self.asset_label(alert.asset)
+        setup_label = SETUP_LABELS.get(alert.setup, alert.setup)
+        return (
+            f"<b>[{label}]</b> ✅ TAKE PROFIT HIT - {setup_label}\n"
+            f"Ticker: <code>{alert.ticker}</code>\n"
+            f"Buy {alert.direction} at {alert.entry_ask}¢ took profit at {hit_ask}¢ "
+            f"(target {alert.tp_target}¢)\n"
+            f"Consider closing the position."
+        )
+
+    async def _send(self, text: str) -> None:
+        if self.dry_run:
+            log.info("[dry-run] %s", text)
+            return
+        if self.telegram is None:
+            log.info("[no-telegram] %s", text)
+            return
+        await self.telegram.send(text)
+
+    # =================================================================
+    # health
+    # =================================================================
+    async def check_health(self, now: float) -> None:
+        """
+        Send a Telegram message when a feed disconnects or goes stale.
+
+        One message per state change (plus a 10 minute re-notification), so a
+        long outage does not flood the chat.
+        """
+        stale_after = float(self.config.get("pyth.stale_after_s", 90) or 90)
+        for asset in self.assets:
+            feed = self.feeds.get(asset)
+            problem: Optional[str] = None
+            if feed is not None:
+                age = feed.stale_seconds(now)
+                if age is None or age > stale_after:
+                    problem = f"no price update for {0 if age is None else int(age)}s"
+                elif not getattr(feed, "connected", True) and getattr(feed, "last_error", None):
+                    problem = f"feed disconnected: {feed.last_error}"
+            if problem is None:
+                self._health_state.pop(f"pyth:{asset}", None)
+                continue
+            key = f"pyth:{asset}"
+            previous = self._health_state.get(key)
+            last_sent = self._health_last.get(key, 0.0)
+            if previous == problem and (now - last_sent) < 600:
+                continue
+            self._health_state[key] = problem
+            self._health_last[key] = now
+            await self._send(
+                f"⚠️ <b>Health alert</b> - {self.asset_label(asset)} feed problem: {problem}. "
+                f"Alerts for this asset are paused until data resumes."
+            )
+
+    # =================================================================
+    # main evaluation
+    # =================================================================
+    async def tick(self, now: Optional[float] = None) -> List[Candidate]:
+        """
+        One evaluation pass.  Returns the list of candidates that fired.
+
+        Called once per second by the live loop and once per recorded event
+        by the replay driver.
+        """
+        now = now if now is not None else self.clock()
+        fired: List[Candidate] = []
+        paused = self.paused()
+        news_reason = self._news_block(now)
+
+        for asset in self.assets:
+            contract = self.contracts.get(asset)
+            series = self.series.get(asset)
+            if contract is None or series is None:
+                continue
+
+            price = series.last_price()
+            # Keep the odds history fresh for the momentum setup.
+            self.odds.setdefault(asset, OddsHistory(window_s=600.0))
+            self.odds[asset].add(now, contract.yes_ask)
+
+            if not self.in_trading_hours(asset, now):
+                continue
+
+            for setup in ("dip", "momentum", "fade"):
+                if not self.config.setup_enabled(asset, setup):
+                    continue
+                evaluator = EVALUATORS.get(setup)
+                if evaluator is None:
+                    continue
+
+                ctx = SetupContext(
+                    asset=asset,
+                    now=now,
+                    contract=contract,
+                    price=price,
+                    series=series,
+                    ask_yes=contract.yes_ask,
+                    ask_no=contract.ask_for("NO"),
+                    minutes_left=contract.minutes_left(now),
+                    odds=self.odds[asset],
+                    settings=self.effective_settings(asset, setup),
+                    setup=setup,
+                )
+                candidate = evaluator(ctx)
+                if candidate is None:
+                    continue
+
+                # ---- filters: all enabled filters must agree -------------
+                corr, other_move = self._correlation(asset, now)
+                inputs = FilterInputs(
+                    asset=asset,
+                    now=now,
+                    setup=setup,
+                    direction=candidate.direction,
+                    trend=self._trend(asset, now),
+                    correlation=corr,
+                    dxy_direction=self._dxy_direction(),
+                    other_return_pct=other_move,
+                )
+                results = evaluate_all(self.config, inputs, self.series, [a for a in self.assets if a != asset])
+                if any(not r.passed for r in results):
+                    continue
+
+                # ---- add-on 2: COMEX agreement ---------------------------
+                comex_ok, _move = self._comex_ok(asset)
+                if not comex_ok:
+                    continue
+
+                # ---- cooldown --------------------------------------------
+                if not self._cooldown_ok(asset, setup, contract.ticker, now):
+                    continue
+
+                if paused:
+                    continue
+                if news_reason:
+                    continue
+
+                await self._fire(asset, setup, candidate, contract, now, results, news_reason)
+                fired.append(candidate)
+        return fired
+
+    async def _fire(
+        self,
+        asset: str,
+        setup: str,
+        candidate: Candidate,
+        contract: Contract,
+        now: float,
+        filter_results,
+        news_reason: Optional[str],
+    ) -> None:
+        """Send the alert, journal it, and start watching it for TP/settlement."""
+        text = self.format_alert(asset, candidate, contract)
+        if news_reason:
+            text += f"\n⚠️ NEWS: {news_reason}"
+        if filter_results:
+            checks = " | ".join(f"{r.name}:{r.icon}" for r in filter_results)
+            text += f"\nFilters: {checks}"
+        await self._send(text)
+
+        key = f"{asset}|{setup}|{contract.ticker}"
+        self._fired_at[key] = now
+        self._asset_last_alert[asset] = now
+        self._asset_alert_times.setdefault(asset, []).append(now)
+
+        tp_target = candidate.tp_target
+        alert = ActiveAlert(
+            key=key,
+            asset=asset,
+            setup=setup,
+            ticker=contract.ticker,
+            direction=candidate.direction,
+            entry_ask=candidate.entry_ask,
+            max_entry=candidate.max_entry,
+            tp_cents=candidate.take_profit_cents,
+            tp_target=tp_target,
+            target_price=candidate.target_price,
+            close_time=contract.close_time,
+            alerted_ts=now,
+            minutes_left=candidate.minutes_left,
+            notes="; ".join(candidate.reasons),
+        )
+        self._active[key] = alert
+
+        if self.logbook:
+            self.logbook.add_alert(
+                {
+                    "alert_ts": now,
+                    "asset": asset,
+                    "setup": setup,
+                    "ticker": contract.ticker,
+                    "target_price": candidate.target_price,
+                    "direction": candidate.direction,
+                    "entry_ask_cents": candidate.entry_ask,
+                    "max_entry_cents": candidate.max_entry,
+                    "tp_cents": candidate.take_profit_cents,
+                    "tp_target_cents": tp_target,
+                    "price_at_alert": candidate.price_at_alert,
+                    "minutes_left": candidate.minutes_left,
+                    "filters": "|".join(f"{r.name}={'ok' if r.passed else 'blocked'}" for r in filter_results),
+                    "odds_at_alert": contract.yes_ask,
+                    "notes": alert.notes,
+                }
+            )
+
+    # =================================================================
+    # TP tracking and settlement
+    # =================================================================
+    async def check_open_alerts(self, now: Optional[float] = None) -> None:
+        """
+        Watch every open alert for its take-profit level and its settlement.
+
+        Called from the same 1 second loop as ``tick``.
+        """
+        now = now if now is not None else self.clock()
+        for key, alert in list(self._active.items()):
+            contract = self._contract_by_ticker.get(alert.ticker) or self.contracts.get(alert.asset)
+            if contract is None:
+                continue
+
+            # ---- take profit -------------------------------------------
+            if alert.tp_target and not alert.tp_hit:
+                ask = contract.ask_for(alert.direction)
+                if ask is not None and ask >= alert.tp_target:
+                    alert.tp_hit = True
+                    alert.outcome = "tp"
+                    alert.pnl_cents = float(alert.tp_cents)
+                    await self._send(self.format_tp_hit(alert, ask))
+                    if self.logbook:
+                        self.logbook.update_alert(
+                            {
+                                "ticker": alert.ticker,
+                                "alert_ts": alert.alerted_ts,
+                                "setup": alert.setup,
+                            },
+                            {
+                                "odds_at_tp": ask,
+                                "outcome": "tp",
+                                "pnl_cents": alert.tp_cents,
+                            },
+                        )
+
+            # ---- settlement -------------------------------------------
+            if now >= alert.close_time and not alert.settled:
+                alert.settled = True
+                series = self.series.get(alert.asset)
+                settlement_price = None
+                if series:
+                    # The last price at or before the close is the settlement
+                    # reference for this contract.
+                    settlement_price = series.price_at_or_before(alert.close_time)
+                    if settlement_price is None:
+                        settlement_price = series.last_price()
+                if settlement_price is not None and alert.target_price is not None:
+                    won = (
+                        settlement_price >= alert.target_price
+                        if alert.direction.upper() == "YES"
+                        else settlement_price < alert.target_price
+                    )
+                else:
+                    won = None
+                if alert.tp_hit:
+                    final = "tp"
+                    pnl = alert.pnl_cents
+                elif won is None:
+                    final = "unknown"
+                    pnl = None
+                else:
+                    final = "win" if won else "loss"
+                    pnl = float(100 - alert.entry_ask) if won else float(-alert.entry_ask)
+                alert.outcome = final
+                alert.pnl_cents = pnl
+                if self.logbook:
+                    self.logbook.update_alert(
+                        {
+                            "ticker": alert.ticker,
+                            "alert_ts": alert.alerted_ts,
+                            "setup": alert.setup,
+                        },
+                        {
+                            "odds_at_expiry": contract.yes_ask,
+                            "settlement_price": settlement_price,
+                            "outcome": final,
+                            "pnl_cents": pnl,
+                        },
+                    )
+                self._active.pop(key, None)
+
+    # =================================================================
+    # status
+    # =================================================================
+    def status_lines(self) -> List[str]:
+        """Lines used by the /status Telegram command."""
+        lines: List[str] = []
+        lines.append("Paused: " + ("YES" if self.paused() else "no"))
+        for asset in self.assets:
+            lines.append(f"\n<b>{self.asset_label(asset)}</b>")
+            for setup in ("dip", "momentum", "fade"):
+                state = "ON " if self.config.setup_enabled(asset, setup) else "off"
+                lines.append(f"  {SETUP_LABELS.get(setup, setup)}: {state}")
+            contract = self.contracts.get(asset)
+            if contract:
+                price = self.series.get(asset).last_price() if asset in self.series else None
+                lines.append(f"  Contract: {contract.ticker}")
+                lines.append(f"  Target: {contract.target_price}")
+                lines.append(f"  YES ask: {contract.yes_ask}¢  NO ask: {contract.ask_for('NO')}¢")
+                if price is not None:
+                    lines.append(f"  Price: {price:.4f}")
+        lines.append("\n<b>Filters</b>")
+        for name in ("trend", "correlation", "dxy"):
+            state = "ON " if self.config.filter_enabled(name) else "off"
+            lines.append(f"  {name}: {state}")
+        lines.append("\n<b>Key numbers</b>")
+        for asset in self.assets:
+            for alias in ("max_entry", "bounce_pct", "move_pct", "tp_cents", "fade_cheap"):
+                lines.append(f"  {asset}.{alias}: {self.config.describe_setting(asset, alias)}")
+        return lines

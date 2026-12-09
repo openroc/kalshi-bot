@@ -1,0 +1,365 @@
+# kalshi15m-alerts
+
+A small, fast **alert-only** bot for Kalshi's 15-minute metals markets
+(`KXGOLD15M` and `KXSILVER15M`).
+
+It watches the underlying metal price on **Pyth Network** (the same source
+Kalshi settles these contracts against) and the live contract odds on the
+**Kalshi API**, and sends you a Telegram message when one of three setups
+triggers.
+
+> **The bot never trades.** It has no order code path at all. The HTTP client
+> physically refuses to call any Kalshi endpoint whose path contains
+> `order`, `portfolio`, `cancel`, `fcm` or `create_batch`
+> (`k15m/kalshi.py::_assert_read_only`). You never need to give it a Kalshi
+> key that can trade, and if you do give it one, only read endpoints are
+> ever touched.
+
+---
+
+## 1. What it does
+
+| Setup | Condition (all configurable per asset) | Alert |
+|---|---|---|
+| **A - Dip Reversal** | price below the contract target **and** YES ask ≤ 15¢ **and** 4–8 min left **and** price bounced ≥ 0.1 % in the last 60 s | Buy YES, hold to expiry |
+| **B - Momentum Scalp** | underlying moved ≥ X % in 30–60 s **and** the odds moved < Y¢ (i.e. odds lag behind) **and** 5–12 min left | Buy YES/NO in the direction of the move, TP +10–15¢ |
+| **C - Overreaction Fade** | ≥ 10 min left **and** price spiked ≥ 0.03 % past the target **and** YES ≥ 85¢ (or ≤ 15¢) | Buy the cheap side at ≤ 15¢ |
+
+Optional **filters** (each on/off; when on, **all** of them must agree):
+
+* **HTF trend** – 1H/4H EMA pair computed from the Pyth history
+  (e.g. only allow Buy-YES dip alerts in an uptrend).
+* **Gold/silver correlation** – the two metals must not disagree.
+* **DXY direction** – a rising dollar usually pressures metals.
+
+**Reliability:** one alert per setup per contract window (cooldown), plus a
+per-asset cooldown and an hourly cap; a Telegram health message when a feed
+disconnects or goes stale; trading-hours gating so you never get a false
+alert from a closed market.
+
+**Journal:** every alert is written to `logs/alerts.csv` with the odds at the
+alert, at take-profit and at expiry, the settlement price and the outcome.
+
+**Paper / replay mode:** run the identical decision logic against a recorded
+feed file (or a synthetic demo session) with no network at all.
+
+---
+
+## 2. Requirements
+
+* Python **3.11+** (tested on 3.12)
+* A **Telegram bot token** and your numeric **chat id**
+* A **Pyth API key** – free, see below
+* *(optional)* A **Kalshi API key** – only needed for the WebSocket feed
+
+### Getting a Pyth API key (required since 2026-07-31)
+
+Pyth moved price data behind an API key. Register a free account at
+**<https://app.pyth.com>**, create an API key and put it in `.env`:
+
+```
+PYTH_API_KEY=your_key_here
+```
+
+The bot resolves the feed ids and the exponent automatically from the public
+symbols API (`Metal.Index.GOLD/USD` → Lazer id `3153`, exponent `-5`;
+`Metal.Index.SILVER/USD` → Lazer id `3154`, exponent `-5`).
+
+### Getting a Kalshi API key (optional)
+
+* **REST market data works keyless** – the bot polls the active contract
+  every 3 s and still works out of the box.
+* The **WebSocket** (ticker + order book deltas, ~50 ms updates) requires
+  `KALSHI_API_KEY_ID` + `KALSHI_PRIVATE_KEY` in `.env`. Create the key at
+  kalshi.com → Settings → API Keys. The private key is one PEM string; keep
+  the `\n` escapes in `.env` (see `.env.example`).
+
+---
+
+## 3. Install
+
+```bash
+cd kalshi15m-alerts
+python3 -m venv .venv
+./.venv/bin/pip install -r requirements.txt
+cp .env.example .env      # then fill it in
+```
+
+`.env`:
+
+```
+TELEGRAM_BOT_TOKEN=1234567890:AAxxxxx
+TELEGRAM_CHAT_ID=123456789          # your numeric chat id (@userinfobot)
+TELEGRAM_EXTRA_CHAT_IDS=            # optional, comma separated
+PYTH_API_KEY=...                    # REQUIRED (free)
+KALSHI_API_KEY_ID=                  # optional - websocket only
+KALSHI_PRIVATE_KEY=
+```
+
+---
+
+## 4. Run it
+
+```bash
+# 1) sanity check: what do the feeds return right now?
+./.venv/bin/python -m k15m.main --mode probe
+
+# 2) demo: write a synthetic session and replay it (no network)
+./.venv/bin/python -m k15m.main --mode demo --replay logs/demo_session.jsonl
+./.venv/bin/python -m k15m.main --mode replay --replay logs/demo_session.jsonl
+
+# 3) paper mode: live feeds, but alerts are only printed (and journalled)
+./.venv/bin/python -m k15m.main --mode paper
+
+# 4) live mode: real alerts on Telegram
+./.venv/bin/python -m k15m.main --mode live
+
+# 5) live mode while also recording the raw feed, so you can replay later
+./.venv/bin/python -m k15m.main --mode live --record logs/session.jsonl
+```
+
+Useful flags: `--config`, `--settings`, `--logbook`, `--data-dir`,
+`--dry-run`, `--log-level`.
+
+---
+
+## 5. Telegram commands (your chat id only)
+
+| Command | Effect |
+|---|---|
+| `/status` | setups/filters on-off plus every current number |
+| `/toggle <asset> <setup\|filter> <on\|off>` | e.g. `/toggle gold momentum off`, `/toggle trend on` |
+| `/set <asset> <setting> <value>` | e.g. `/set gold max_entry 12` |
+| `/pause` / `/resume` | stop / start all alerts |
+| `/alerts` | the last alerts from the CSV journal |
+| `/help` | command list |
+
+Aliases: setups `a/dip`, `b/momentum`, `c/fade`; filters `trend/htf`,
+`correlation/corr`, `dxy/dollar`.
+Settings: `max_entry`, `bounce_pct`, `bounce_window`, `dip_min_minutes`,
+`dip_max_minutes`, `move_pct`, `momentum_window`, `max_odds_move`,
+`momentum_min_minutes`, `momentum_max_minutes`, `tp_cents`, `fade_min_minutes`,
+`fade_extreme`, `fade_cheap`, `fade_spike`, `fade_tp_cents`.
+
+Every change is written to `data/settings.json` (atomic write) and **survives
+a restart**. `config.yaml` keeps the defaults; the runtime file overrides it.
+
+Commands from any other chat id are rejected ("⛔ Unauthorized.").
+
+---
+
+## 6. Configuration (`config.yaml`)
+
+One file holds everything. The interesting parts:
+
+```yaml
+assets:
+  gold:
+    kalshi_series: "KXGOLD15M"
+    pyth:
+      symbol: "Metal.Index.GOLD/USD"
+    setups:
+      dip:     { enabled: true, max_entry_cents: 15, min_minutes_left: 4, ... }
+      momentum:{ enabled: true, move_pct: 0.15, window_s: 45, ... }
+      fade:    { enabled: true, extreme_cents: 85, cheap_cents: 15, ... }
+  silver: ...        # identical knobs, separate numbers
+filters:
+  trend: { enabled: false, timeframe: "1h", fast_ema: 12, slow_ema: 26 }
+  correlation: { enabled: false, lookback_minutes: 15, min_abs_corr: 0.5 }
+  dxy: { enabled: false, symbol: "DX-Y.NYB" }
+```
+
+`risk.per_asset_cooldown_s` and `risk.max_alerts_per_hour` protect against
+feed glitches; `trading_hours.windows` gates the session (UTC by default).
+
+### Adding another 15-minute series (BTC, SPX, WTI, …)
+
+**Config only – no code change.** Copy the `gold` block, change the series
+ticker and the Pyth symbol. The other Kalshi 15-minute series are
+`KXWTI15M`, `KXNATGAS15M`, `KXCOPPER15M`, `KXPLATINUM15M`, `KXPALLADIUM15M`,
+`KXBRENT15M`.
+
+```yaml
+  bitcoin:
+    enabled: true
+    label: "BITCOIN 15M"
+    kalshi_series: "KXBTC15M"
+    pyth:
+      symbol: "Crypto.BTC/USD"
+    setups: { ...same shape... }
+```
+
+---
+
+## 7. The CSV journal (`logs/alerts.csv`)
+
+`alert_ts, alert_ts_iso, asset, setup, ticker, target_price, direction,
+entry_ask_cents, max_entry_cents, tp_cents, tp_target_cents, price_at_alert,
+minutes_left, filters, odds_at_alert, odds_at_tp, odds_at_expiry,
+settlement_price, outcome, pnl_cents, notes`
+
+`outcome` is `tp` (take-profit hit), `win`, `loss` or `unknown`;
+`pnl_cents` is the paper profit in cents per contract.
+
+---
+
+## 8. Run it 24/7 on a VPS
+
+Pick one of the three hosts below – all of them run Ubuntu 24.04 and the
+same `systemd` service. The code is identical; only the price differs.
+
+### 8.1 DigitalOcean (recommended – $6/month)
+
+1. Create an account, then *Create → Droplets → Ubuntu 24.04 LTS → Basic → $6/mo
+   (1 GB RAM, 1 vCPU, 25 GB SSD, 1 TB transfer)* → pick a region close to
+   you → add your SSH key → create.
+2. SSH in: `ssh root@<droplet-ip>` (or your user).
+3. Run the setup script:
+
+   ```bash
+   git clone <your-repo> kalshi15m-alerts   # or copy the files over
+   cd kalshi15m-alerts
+   bash deploy/setup_ubuntu.sh
+   ```
+
+4. Edit `.env` (`nano .env`), then start it:
+
+   ```bash
+   sudo systemctl start k15m
+   sudo journalctl -u k15m -f
+   ```
+
+### 8.2 AWS Lightsail (from $5/month)
+
+1. AWS console → *Lightsail* → *Create instance* → *Linux/Unix* → *Ubuntu 24.04
+   LTS* → plan **$5/mo** (512 MB – fine for this bot) or **$7/mo** (1 GB,
+   recommended) → choose a region → *Create instance*.
+2. Connect with the browser-based SSH client or `ssh -i <key> ubuntu@<ip>`.
+3. Same three commands as above (`git clone` / `bash deploy/setup_ubuntu.sh` /
+   `systemctl start k15m`).
+4. In *Lightsail → Networking*, keep the firewall closed – the bot only makes
+   outbound connections. If you want the browser dashboard, open TCP 8080.
+
+### 8.3 Railway (from ~$5/month + usage)
+
+1. Railway → *New Project → Deploy from GitHub repo* → pick the repo.
+2. *Settings → Deploy* → **Start command**: `python -m k15m.main --mode live`
+   (Railway's Python builder installs `requirements.txt` automatically).
+3. *Variables* → add `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `PYTH_API_KEY`
+   (+ optional Kalshi key).
+4. Add a **volume** mounted at `/data` and set `--data-dir /data
+   --logbook /data/logs/alerts.csv` in the start command so the journal
+   survives redeploys.
+5. Railway's default sleep behaviour will pause the bot – on the Hobby plan
+   set *Healthcheck* / disable sleep, or move to a VPS for a genuinely 24/7
+   service.
+
+### 8.4 What "always on" means
+
+* `systemd` with `Restart=always` restarts the bot after a crash or a
+  reboot (`sudo systemctl enable k15m`).
+* Logs: `logs/bot.log` and `sudo journalctl -u k15m -f`.
+* Update the code with `git pull && sudo systemctl restart k15m`.
+
+---
+
+## 9. Add-on 1 – economic news filter (quoted separately)
+
+**Included in the code, disabled by default.** `config.yaml → news_calendar`.
+
+* **Provider:** ForexFactory weekly calendar JSON
+  (`https://nfs.faireconomy.media/ff_calendar_thisweek.json`) – free, no API
+  key, no account.
+* **Behaviour:** pauses (or flags) alerts within `buffer_minutes` (default 15)
+  of high-impact USD events (CPI, FOMC, Nonfarm Payrolls, ISM, PMI, PPI…).
+* **Cost: $0/month.** Optional: Trading Economics API ($49/mo) or Econoday
+  (≈ $60/mo) if you want a guaranteed, higher-quality feed.
+
+## 10. Add-on 2 – COMEX gold/silver futures feed (quoted separately)
+
+**Provider options**
+
+| Provider | Data | Cost |
+|---|---|---|
+| **Stooq CSV** (default in code, `gc.f` / `si.f`) | COMEX gold/silver futures, daily close, ~15 min delayed | **$0/month** |
+| **Databento – CME Standard** | live CME/COMEX trades & quotes, full history | **$199/month** (personal); Plus $1,750/mo; Unlimited $4,500/mo; usage-based history from ~$0.50/GB; $125 new-user credits |
+| **Barchart** | COMEX real-time | ≈ $99–$149/month |
+
+**How it is used:** `config.yaml → comex`. With `require_agreement: true` an
+alert is only sent when the futures move confirms the signal (e.g. the futures
+also sold off before a dip-reversal BUY-YES alert). `DATABENTO_API_KEY` in
+`.env` is only needed if you switch the provider to Databento.
+
+**Recommendation:** start with the free Stooq cross-check; move to Databento
+Standard ($199/mo) only if you decide the intraday futures signal is worth
+a paid feed. I would not buy it before the bot has run for a few weeks.
+
+---
+
+## 11. Commercial terms
+
+**Fixed price, two milestones**
+
+| Milestone | Content | Price |
+|---|---|---|
+| **M1** | Live Pyth + Kalshi feeds, automatic contract rollover, Setup A (Dip Reversal) working, Telegram alert format, take-profit follow-up, health checks, CSV journal, `.env` + `config.yaml` | **$600** |
+| **M2** | Setups B & C, all three filters, full Telegram control set (`/status`, `/toggle`, `/set`, `/pause`, `/resume`), paper/replay mode, multi-asset support, full hosting documentation + handover session | **$900** |
+| **Total** | | **$1,500** |
+
+**Deployment on your server (quoted separately):** **$150 one-off** –
+server provisioning, `systemd` service, log rotation, first-day monitoring of
+the live feeds and a tuning pass of the thresholds with you against real
+market data. Provider hosting is billed directly by the provider
+(DigitalOcean $6/mo recommended, Lightsail $5–7/mo, Railway $5/mo + usage)
+and is *not* included in the $150.
+
+Optional extras, priced on request: Databento COMEX live feed integration
+($200 labour + $199/mo provider), Trading Economics calendar upgrade
+($100 labour + $49/mo provider), a browser dashboard, additional 15-minute
+series (BTC/WTI/SPX) beyond the two metals ($80 each).
+
+Payment: 50 % with M1, 50 % with M2. You own the code from the first
+milestone (this repository is yours; the licence is yours to choose).
+
+---
+
+## 12. Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| No alerts at all | `python -m k15m.main --mode probe` – are the feeds returning data? Check `PYTH_API_KEY`. |
+| "no price update for Ns" | The Pyth feed is stale – check the key and the network. Alerts are suppressed while stale. |
+| Kalshi websocket not connecting | Needs `KALSHI_API_KEY_ID` + `KALSHI_PRIVATE_KEY`; without them the bot falls back to REST polling (3 s). |
+| Kalshi returns 0 markets | The series ticker may be wrong, or the network blocks `external-api.kalshi.com`. Run `python scripts/probe_kalshi.py` and paste the output. |
+| Wrong price scale (1000× off) | The Pyth exponent was not resolved – check `pyth.symbol` in `config.yaml` against <https://pyth.dourolabs.app/v1/symbols>. |
+| No Telegram messages | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` in `.env`; the bot logs "no PYTH_API_KEY configured" style warnings at startup. |
+| Alerts arrive but nothing happens | The bot only alerts – it never places trades. You place the trades yourself. |
+
+---
+
+## 13. Project layout
+
+```
+k15m/
+  config.py         config.yaml + runtime overrides
+  settings_store.py data/settings.json (persisted Telegram changes)
+  indicators.py     returns, EMA, trend, correlation
+  pyth.py           Pyth Lazer WS / Hermes REST client (read only)
+  kalshi.py         Kalshi REST + WS client, read-only guard, rollover
+  setups.py         Setups A / B / C (pure functions)
+  filters.py        trend / correlation / DXY filters
+  macro.py          DXY, economic calendar, COMEX
+  engine.py         the decision loop, cooldowns, TP tracking, journal
+  replay.py         recorder, replay driver, synthetic demo session
+  telegram.py       Bot API send + long-poll commands
+  logbook.py        CSV journal
+  main.py           CLI (live / paper / replay / demo / probe)
+scripts/
+  probe_kalshi.py   connectivity diagnostics for the server
+deploy/
+  setup_ubuntu.sh   one-shot Ubuntu VPS setup
+  k15m.service      systemd unit
+tests/              pytest suite (36 tests)
+```
+
+Run the tests with `./.venv/bin/python -m pytest -q`.

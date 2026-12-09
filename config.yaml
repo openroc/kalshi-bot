@@ -1,0 +1,256 @@
+# =====================================================================
+#  kalshi15m-alerts -- single configuration file
+#  Every threshold lives here.  Telegram runtime changes (/set, /toggle)
+#  are stored separately in data/settings.json and OVERRIDE these values,
+#  so a restart never loses a change you made from Telegram.
+# =====================================================================
+
+# Master switch for the loop. "live" = real feeds, "replay" = recorded file.
+mode: live
+
+# How often the evaluation loop runs (seconds).  1.0 keeps alerts well
+# inside the "within 1 second of the condition" requirement.
+loop_interval_s: 1.0
+
+kalshi:
+  # Current Kalshi API hosts (the legacy api.elections.kalshi.com also works).
+  base_url: "https://external-api.kalshi.com/trade-api/v2"
+  ws_url: "wss://external-api-ws.kalshi.com/trade-api/ws/v2"
+  # Fallback REST polling is used only if the websocket cannot be opened.
+  poll_interval_s: 3.0
+  # How often we re-scan the series for the next contract (rollover).
+  discovery_interval_s: 20.0
+  # Market data is public: leave false and run fully keyless.
+  # If you set an API key, only READ endpoints are ever touched --
+  # the client hard-blocks every order/trade/portfolio endpoint.
+  require_auth: false
+
+pyth:
+  hermes_rest: "https://hermes.pyth.network/v2"
+  # Transport: "lazer_ws" (websocket, lowest latency) or "hermes_rest" (poll).
+  transport: "lazer_ws"
+  # API key goes in .env as PYTH_API_KEY (free tier at https://app.pyth.com).
+  # Leaving it empty makes the feed retry in the background without prices.
+  api_key: ""
+  # If no price tick arrives for this long, the feed is considered stale
+  # and alerts are suppressed (plus a health message is sent).
+  stale_after_s: 90
+  # Fallback REST poll interval used when the websocket is unavailable.
+  rest_poll_interval_s: 5.0
+
+telegram:
+  enabled: true
+  parse_mode: "HTML"
+  # Bot token + chat id come from .env (never commit them here).
+  # Only this chat id may run commands.
+  allowed_chat_ids_env: "TELEGRAM_CHAT_ID"
+
+# Global safety valves
+risk:
+  # Do not fire more than one alert per asset per this many seconds.
+  per_asset_cooldown_s: 30
+  # Max alerts per asset per rolling hour (protects against feed glitches).
+  max_alerts_per_hour: 20
+  # Only fire alerts when the contract has traded at least this many contracts.
+  min_contract_volume: 0
+
+# ---------------------------------------------------------------------
+# Trading session windows (UTC).  Outside these windows the bot stays
+# silent so you never get a "false" alert from a dead/closed market.
+# Kalshi's 15-minute metals contracts print essentially around the clock,
+# so the default is 24/7.  Narrow it to your own session if you want.
+# ---------------------------------------------------------------------
+trading_hours:
+  timezone: "UTC"
+  # days: 0=Monday ... 6=Sunday (Python weekday convention)
+  windows:
+    - days: [0, 1, 2, 3, 4, 5, 6]
+      start: "00:00"
+      end: "23:59"
+
+# ---------------------------------------------------------------------
+# Assets.  ADDING A NEW 15-MINUTE SERIES = ADD ONE BLOCK HERE.
+# No code change is required for BTC / SPX / WTI / copper / etc.
+# ---------------------------------------------------------------------
+assets:
+
+  gold:
+    enabled: true
+    label: "GOLD 15M"
+    kalshi_series: "KXGOLD15M"
+    pyth:
+      # Either give the exact feed id ...
+      price_feed_id: "fa0f57505be633c026896e15afef2c7ce2cf8ff9a45349d1da737f4f01266b01"
+      # ... or a query that is resolved once at startup via the Hermes API.
+      query: "Gold"
+      # The symbol as listed in the Pyth symbols API (used to look up the
+      # Lazer feed id and the exponent).
+      symbol: "Metal.Index.GOLD/USD"
+
+    # ---- Setups: on/off + all thresholds for this asset -------------
+    setups:
+      # Setup A -- Dip Reversal
+      dip:
+        enabled: true
+        max_entry_cents: 15          # YES ask must be <= this
+        min_minutes_left: 4          # window must have this much time left
+        max_minutes_left: 8
+        bounce_pct: 0.1              # price must bounce >= this % in window
+        bounce_window_s: 60          # bounce measured over this many seconds
+        min_bounce_from_low: true    # rebound measured off the window low
+        require_price_below_target: true
+
+      # Setup B -- Momentum Scalp
+      momentum:
+        enabled: true
+        move_pct: 0.15               # [X] % move of the underlying
+        window_s: 45                 # over this many seconds (30-60 typical)
+        max_odds_move_cents: 3       # [Y] cents the odds may lag behind
+        min_minutes_left: 5
+        max_minutes_left: 12
+        take_profit_cents: 12        # +[10-15] cents on the traded side
+        min_ask_cents: 3             # do not alert into a 0-2c market
+
+      # Setup C -- Overreaction Fade
+      fade:
+        enabled: true
+        min_minutes_left: 10         # only early in the window
+        spike_pct: 0.03              # price must be this far past the target
+        extreme_cents: 85            # YES >= 85c  (or <= 15c) == overreaction
+        cheap_cents: 15              # buy the cheap side at <= this
+        take_profit_cents: 15
+        min_ask_cents: 3
+
+    # Extra per-asset trading window override (optional).
+    trading_hours: null
+
+  silver:
+    enabled: true
+    label: "SILVER 15M"
+    kalshi_series: "KXSILVER15M"
+    pyth:
+      price_feed_id: "6afca47e1c79ecd0d2844327efb463478417a9d498dfb0915ce5e88ae6d952d3"
+      query: "Silver"
+      symbol: "Metal.Index.SILVER/USD"
+
+    setups:
+      dip:
+        enabled: true
+        max_entry_cents: 15
+        min_minutes_left: 4
+        max_minutes_left: 8
+        bounce_pct: 0.1
+        bounce_window_s: 60
+        min_bounce_from_low: true
+        require_price_below_target: true
+
+      momentum:
+        enabled: true
+        move_pct: 0.15
+        window_s: 45
+        max_odds_move_cents: 3
+        min_minutes_left: 5
+        max_minutes_left: 12
+        take_profit_cents: 12
+        min_ask_cents: 3
+
+      fade:
+        enabled: true
+        min_minutes_left: 10
+        spike_pct: 0.03
+        extreme_cents: 85
+        cheap_cents: 15
+        take_profit_cents: 15
+        min_ask_cents: 3
+
+    trading_hours: null
+
+# ---------------------------------------------------------------------
+# Filters.  All default OFF.  When ON, every enabled filter must agree
+# before an alert is sent.
+# ---------------------------------------------------------------------
+filters:
+
+  # Higher-timeframe trend, computed from the Pyth price history.
+  trend:
+    enabled: false
+    timeframe: "1h"                 # bar size used for the EMA pair
+    fast_ema: 12
+    slow_ema: 26
+    flat_band_pct: 0.02             # |EMA fast-slow| below this == "flat"
+    # If the trend cannot be computed (not enough history) the filter fails
+    # unless fail_open is true.
+    fail_open: false
+    # Per setup / direction requirement.  "up" | "down" | "flat" | "aligned"
+    #   aligned = the trend must point in the same direction as the trade.
+    rules:
+      dip:
+        YES: "up"
+      momentum:
+        YES: "aligned"
+        NO: "aligned"
+      fade: {}
+
+  # Gold/silver correlation gate.
+  correlation:
+    enabled: false
+    lookback_minutes: 15
+    min_abs_corr: 0.5
+    # mode:
+    #   abs_min    -> require |corr| >= min_abs_corr
+    #   same_sign  -> the other metal must not be moving against us
+    mode: "abs_min"
+    # If the correlation cannot be computed the filter fails unless fail_open.
+    fail_open: false
+
+  # US dollar index direction.  A strong dollar usually pressures metals.
+  dxy:
+    enabled: false
+    # symbol for the Yahoo/Stooq fallback feed
+    symbol: "DX-Y.NYB"
+    # rules map a trade direction to the DXY direction that is ALLOWED.
+    #   YES -> ["down", "flat"]  means "only buy YES when the dollar is not up"
+    rules:
+      YES: ["down", "flat"]
+      NO: ["up", "flat"]
+    # If the DXY feed is unavailable the filter FAILS (all filters must agree)
+    # unless you set fail_open: true.
+    fail_open: false
+
+# ---------------------------------------------------------------------
+# Optional add-on 1: economic news calendar.
+# Free source: ForexFactory weekly JSON (no API key).
+# ---------------------------------------------------------------------
+news_calendar:
+  enabled: false
+  url: "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+  # Pause alerts this many minutes before and after a high-impact USD event.
+  buffer_minutes: 15
+  # Only these USD events matter for metals.
+  keywords: ["CPI", "FOMC", "Fed", "Nonfarm", "NFP", "Payroll", "ISM", "PMI", "GDP", "PPI"]
+  impact_levels: ["High"]
+  # mode: "pause" (suppress) | "flag" (send the alert with a NEWS tag)
+  mode: "pause"
+
+# ---------------------------------------------------------------------
+# Optional add-on 2: COMEX futures cross-check (see README).
+#   provider "stooq"  -> free, delayed, no key
+#   provider "none"   -> disabled
+# ---------------------------------------------------------------------
+comex:
+  enabled: false
+  provider: "stooq"
+  symbols:
+    gold: "gc.f"
+    silver: "si.f"
+  # Require the futures move to agree with the signal before alerting.
+  require_agreement: false
+  min_move_pct: 0.05
+
+logging:
+  # CSV journal of every alert
+  alerts_csv: "logs/alerts.csv"
+  # Raw feed recorder (JSONL) -- feed this file to --mode replay
+  record_file: "logs/session.jsonl"
+  # Also write raw feed to disk while live
+  record_while_live: false
