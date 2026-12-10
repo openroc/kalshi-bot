@@ -95,7 +95,7 @@ class SetupContext:
         if current is None:
             return None
         if min_from_low:
-            low = self.series.min_since(self.now - window_s)
+            low = self.series.min_since(self.now - window_s, self.now)
             if low is None or low <= 0:
                 return None
             return (current - low) / low * 100.0

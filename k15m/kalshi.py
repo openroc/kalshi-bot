@@ -459,6 +459,8 @@ class KalshiStream:
         self.book = book
         self.ws_url = str(client.cfg.get("ws_url", "wss://external-api-ws.kalshi.com/trade-api/ws/v2"))
         self._subscribed: Set[str] = set()
+        self._sent_tickers: Set[str] = set()
+        self._req_id = 0
         self._task: Optional[asyncio.Task] = None
         self._stopping = False
         self.connected = False
@@ -510,11 +512,25 @@ class KalshiStream:
                     delay = 3.0
                     log.info("Kalshi websocket connected (%s)", self.ws_url)
                     await self._send_subscribe(ws)
-                    async for raw in ws:
-                        if self._stopping:
-                            break
-                        self.last_message_ts = time.time()
-                        await self._handle(raw, ws)
+                    while not self._stopping:
+                        try:
+                            raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                        except asyncio.TimeoutError:
+                            raw = None
+                        except websockets.ConnectionClosed:
+                            raise
+                        if raw is not None:
+                            self.last_message_ts = time.time()
+                            await self._handle(raw, ws)
+                        # The contract rolls over every 15 minutes; the
+                        # subscription has to follow it or the websocket
+                        # keeps streaming the old (closed) market.
+                        if self._subscribed != self._sent_tickers:
+                            log.info(
+                                "Kalshi subscription changed (%d -> %d markets); resubscribing",
+                                len(self._sent_tickers), len(self._subscribed),
+                            )
+                            await self._send_subscribe(ws)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -527,7 +543,7 @@ class KalshiStream:
     async def _send_subscribe(self, ws) -> None:
         if not self._subscribed:
             return
-        self._req_id = getattr(self, "_req_id", 0) + 1
+        self._req_id += 1
         payload = {
             "id": self._req_id,
             "cmd": "subscribe",
@@ -538,6 +554,7 @@ class KalshiStream:
         }
         try:
             await ws.send(json.dumps(payload))
+            self._sent_tickers = set(self._subscribed)
         except Exception as exc:  # noqa: BLE001
             log.debug("Kalshi subscribe failed: %s", exc)
 
@@ -579,8 +596,9 @@ class KalshiStream:
         if not ticker:
             return
         sid = self._sid_map.get("orderbook_delta")
+        self._req_id += 1
         payload = {
-            "id": getattr(self, "_req_id", 0) + 1,
+            "id": self._req_id,
             "cmd": "update_subscription",
             "params": {"sids": [sid] if sid is not None else [], "action": "get_snapshot"},
         }

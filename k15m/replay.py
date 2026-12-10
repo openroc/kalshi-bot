@@ -134,20 +134,25 @@ class ReplayDriver:
 
             elif kind == "market":
                 asset = str(event.get("asset"))
-                contract = Contract(
-                    ticker=str(event.get("ticker", "")),
-                    event_ticker=str(event.get("event_ticker", "")),
-                    series_ticker=str(event.get("series_ticker", "")),
-                    target_price=event.get("target_price"),
-                    yes_bid=event.get("yes_bid"),
-                    yes_ask=event.get("yes_ask"),
-                    no_bid=event.get("no_bid"),
-                    no_ask=event.get("no_ask"),
-                    open_time=float(event.get("open_time", 0) or 0),
-                    close_time=float(event.get("close_time", 0) or 0),
-                    volume=int(event.get("volume", 0) or 0),
-                    updated_ts=ts,
-                )
+                ticker = str(event.get("ticker", ""))
+                # Update the contract in place: a recorded session contains
+                # one market event every few seconds and we do not want to
+                # pile up a new object for every single one of them.
+                contract = self.engine.contract_by_ticker(ticker)
+                if contract is None:
+                    contract = Contract(ticker=ticker)
+                    self.engine.set_contract(asset, contract)
+                contract.event_ticker = str(event.get("event_ticker", ""))
+                contract.series_ticker = str(event.get("series_ticker", ""))
+                # Only overwrite a field when the recording actually carries
+                # it, so a partial market event cannot wipe a good quote.
+                for field_name in ("target_price", "yes_bid", "yes_ask", "no_bid", "no_ask"):
+                    if event.get(field_name) is not None:
+                        setattr(contract, field_name, event.get(field_name))
+                contract.open_time = float(event.get("open_time", 0) or 0)
+                contract.close_time = float(event.get("close_time", 0) or 0)
+                contract.volume = int(event.get("volume", 0) or 0)
+                contract.updated_ts = ts
                 self.engine.set_contract(asset, contract)
 
             result = await self.engine.tick(ts)

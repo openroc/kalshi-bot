@@ -110,15 +110,18 @@ def evaluate_all(
 
     if config.filter_enabled("correlation"):
         cfg = config.filter_cfg("correlation")
-        other_return = None
-        for other in other_assets:
-            series = series_by_asset.get(other)
-            if series is None:
-                continue
-            lookback = float(cfg.get("lookback_minutes", 15)) * 60
-            other_return = series.pct_change(lookback, inputs.now)
-            if other_return is not None:
-                break
+        if inputs.other_return_pct is None:
+            # Fall back to the series we were given (the caller does not
+            # always know the other asset's move).
+            for other in other_assets:
+                series = series_by_asset.get(other)
+                if series is None:
+                    continue
+                lookback = float(cfg.get("lookback_minutes", 15)) * 60
+                other_return = series.pct_change(lookback, inputs.now)
+                if other_return is not None:
+                    inputs.other_return_pct = other_return
+                    break
         results.append(evaluate_correlation(cfg, inputs))
 
     if config.filter_enabled("dxy"):

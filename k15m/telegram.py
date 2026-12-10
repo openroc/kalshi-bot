@@ -67,8 +67,10 @@ class TelegramClient:
     # ------------------------------------------------------------- send
     async def send(self, text: str, chat_id: Optional[int] = None, retries: int = 3) -> bool:
         """
-        Send a message.  Retries with backoff so a transient network blip
-        does not lose an alert.
+        Send a message to one chat (or to every allowed chat).
+
+        Retries with backoff so a transient network blip does not lose an
+        alert.  Returns True when at least one chat accepted the message.
         """
         if not self.enabled:
             log.info("[telegram:disabled] %s", text)
@@ -78,28 +80,34 @@ class TelegramClient:
             log.warning("telegram: no allowed chat ids configured; message dropped")
             return False
         session = await self._ensure_session()
-        payload = {
-            "chat_id": targets[0],
-            "text": text,
-            "parse_mode": self.parse_mode,
-            "disable_web_page_preview": True,
-        }
         url = f"{self.api_base}/bot{self.token}/sendMessage"
-        for attempt in range(retries):
-            try:
-                async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                    body = await resp.json(content_type=None)
-                if body.get("ok"):
-                    return True
-                self.last_error = str(body.get("description"))
-                log.warning("telegram send failed: %s", self.last_error)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                self.last_error = str(exc)
-                log.warning("telegram send error: %s", exc)
-            await asyncio.sleep(0.5 * (attempt + 1))
-        return False
+        delivered = False
+        for target in targets:
+            payload = {
+                "chat_id": target,
+                "text": text,
+                "parse_mode": self.parse_mode,
+                "disable_web_page_preview": True,
+            }
+            for attempt in range(retries):
+                try:
+                    async with session.post(
+                        url, json=payload, timeout=aiohttp.ClientTimeout(total=10)
+                    ) as resp:
+                        body = await resp.json(content_type=None)
+                    if body.get("ok"):
+                        delivered = True
+                        break
+                    self.last_error = str(body.get("description"))
+                    log.warning("telegram send failed: %s", self.last_error)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    self.last_error = str(exc)
+                    log.warning("telegram send error: %s", exc)
+                if attempt < retries - 1:
+                    await asyncio.sleep(0.5 * (attempt + 1))
+        return delivered
 
     # ------------------------------------------------------------ polling
     async def start_polling(self, handler: CommandHandler) -> None:
@@ -153,8 +161,9 @@ class TelegramClient:
         if chat_id is None or not text.startswith("/"):
             return
         if chat_id not in self.chat_ids:
+            # Never answer an unauthorised chat: that would confirm the bot
+            # exists to anybody who finds it.
             log.warning("ignored telegram command from unauthorised chat %s", chat_id)
-            await self.send("⛔ Unauthorized.", chat_id=chat_id)
             return
         parts = text.split()
         command = parts[0].split("@")[0].lower()

@@ -184,6 +184,10 @@ class Engine:
         self.contracts[asset] = contract
         self._contract_by_ticker[contract.ticker] = contract
 
+    def contract_by_ticker(self, ticker: str) -> Optional[Contract]:
+        """A contract we already know about (used to update it in place)."""
+        return self._contract_by_ticker.get(ticker)
+
     def in_trading_hours(self, asset: str, now: float) -> bool:
         """True when the asset's trading window is open."""
         cfg = self.config.asset(asset).get("trading_hours") or self.config.get("trading_hours") or {}
@@ -248,25 +252,30 @@ class Engine:
         provider = self.macro.get("dxy")
         return getattr(provider, "direction", "unknown") if provider else "unknown"
 
-    def _news_block(self, now: float) -> Optional[str]:
+    def _news_block(self, now: float) -> Tuple[Optional[str], bool]:
         """
         Add-on 1: economic calendar.
 
-        Returns a reason string when alerts must be suppressed, otherwise None.
+        Returns ``(reason, suppress)``:
+
+        * reason   - human readable description of the upcoming event, or
+                     None when no relevant event is near.
+        * suppress - True when alerts must not be sent at all ("pause" mode).
+                     In "flag" mode the reason is only attached to the alert.
         """
         cfg = self.config.get("news_calendar", {}) or {}
         if not cfg.get("enabled"):
-            return None
+            return None, False
         calendar = self.macro.get("calendar")
         if calendar is None:
-            return None
+            return None, False
         events = calendar.active_events(now)
         if not events:
-            return None
+            return None, False
         titles = ", ".join(e.title for e in events[:3])
-        if str(cfg.get("mode", "pause")).lower() == "pause":
-            return f"high-impact USD event nearby: {titles}"
-        return None  # "flag" mode: the alert is sent with a NEWS tag
+        reason = f"high-impact USD event nearby: {titles}"
+        suppress = str(cfg.get("mode", "pause")).lower() == "pause"
+        return reason, suppress
 
     def _comex_ok(self, asset: str) -> Tuple[bool, Optional[float]]:
         """
@@ -371,8 +380,10 @@ class Engine:
             problem: Optional[str] = None
             if feed is not None:
                 age = feed.stale_seconds(now)
-                if age is None or age > stale_after:
-                    problem = f"no price update for {0 if age is None else int(age)}s"
+                if age is None:
+                    problem = "no price data received yet"
+                elif age > stale_after:
+                    problem = f"no price update for {int(age)}s"
                 elif not getattr(feed, "connected", True) and getattr(feed, "last_error", None):
                     problem = f"feed disconnected: {feed.last_error}"
             if problem is None:
@@ -403,12 +414,22 @@ class Engine:
         now = now if now is not None else self.clock()
         fired: List[Candidate] = []
         paused = self.paused()
-        news_reason = self._news_block(now)
+        news_reason, news_suppress = self._news_block(now)
+        stale_after = float(self.config.get("pyth.stale_after_s", 90) or 90)
+        risk = self.config.get("risk", {}) or {}
+        min_volume = int(risk.get("min_contract_volume", 0) or 0)
 
         for asset in self.assets:
             contract = self.contracts.get(asset)
             series = self.series.get(asset)
             if contract is None or series is None:
+                continue
+
+            # ---- never evaluate on a stale price ----------------------
+            # The health message promises that alerts are paused while the
+            # feed is dead, so the decision logic has to honour that too.
+            age = series.stale_seconds(now)
+            if age is None or age > stale_after:
                 continue
 
             price = series.last_price()
@@ -417,6 +438,10 @@ class Engine:
             self.odds[asset].add(now, contract.yes_ask)
 
             if not self.in_trading_hours(asset, now):
+                continue
+
+            # ---- liquidity gate --------------------------------------
+            if min_volume and (contract.volume or 0) < min_volume:
                 continue
 
             for setup in ("dip", "momentum", "fade"):
@@ -470,7 +495,7 @@ class Engine:
 
                 if paused:
                     continue
-                if news_reason:
+                if news_suppress:
                     continue
 
                 await self._fire(asset, setup, candidate, contract, now, results, news_reason)
@@ -499,7 +524,11 @@ class Engine:
         key = f"{asset}|{setup}|{contract.ticker}"
         self._fired_at[key] = now
         self._asset_last_alert[asset] = now
-        self._asset_alert_times.setdefault(asset, []).append(now)
+        # Keep only the last hour of alert times (the rolling risk window).
+        cutoff = now - 3600.0
+        times = [t for t in self._asset_alert_times.get(asset, []) if t >= cutoff]
+        times.append(now)
+        self._asset_alert_times[asset] = times
 
         tp_target = candidate.tp_target
         alert = ActiveAlert(
@@ -638,7 +667,8 @@ class Engine:
                 lines.append(f"  {SETUP_LABELS.get(setup, setup)}: {state}")
             contract = self.contracts.get(asset)
             if contract:
-                price = self.series.get(asset).last_price() if asset in self.series else None
+                series = self.series.get(asset)
+                price = series.last_price() if series is not None else None
                 lines.append(f"  Contract: {contract.ticker}")
                 lines.append(f"  Target: {contract.target_price}")
                 lines.append(f"  YES ask: {contract.yes_ask}¢  NO ask: {contract.ask_for('NO')}¢")

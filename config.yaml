@@ -37,6 +37,10 @@ pyth:
   stale_after_s: 90
   # Fallback REST poll interval used when the websocket is unavailable.
   rest_poll_interval_s: 5.0
+  # The price history file (data/price_<asset>.csv) is trimmed to these
+  # limits - a 200ms feed writes ~400k rows per day.
+  history_max_rows: 200000
+  history_max_age_s: 172800
 
 telegram:
   enabled: true

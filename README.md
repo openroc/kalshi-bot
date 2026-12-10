@@ -144,7 +144,8 @@ Settings: `max_entry`, `bounce_pct`, `bounce_window`, `dip_min_minutes`,
 Every change is written to `data/settings.json` (atomic write) and **survives
 a restart**. `config.yaml` keeps the defaults; the runtime file overrides it.
 
-Commands from any other chat id are rejected ("⛔ Unauthorized.").
+Commands from any other chat id are **silently ignored** – the bot does not
+answer strangers, so an unauthorised chat learns nothing about it.
 
 ---
 
@@ -171,6 +172,18 @@ filters:
 
 `risk.per_asset_cooldown_s` and `risk.max_alerts_per_hour` protect against
 feed glitches; `trading_hours.windows` gates the session (UTC by default).
+
+### Keys that are easy to miss
+
+| Key | Meaning |
+|---|---|
+| `mode` | Default run mode (`live` / `paper` / `replay`). The CLI `--mode` overrides it; with no `--mode` the config value is used. |
+| `pyth.stale_after_s` | If no price tick arrives for this long the feed is stale. **Alerts are suppressed for that asset** (a stale price is treated as "no data", never as a 0 % move) and a health message is sent. |
+| `pyth.history_max_rows` / `pyth.history_max_age_s` | Bounds on the price-history file (`data/price_<asset>.csv`). A 200 ms feed writes ~400 k rows/day, so the file is trimmed on write. |
+| `risk.min_contract_volume` | Liquidity gate: only fire an alert when the contract has traded at least this many contracts (`0` = no gate). |
+| `news_calendar.mode` | `"pause"` suppresses alerts near a high-impact USD event, `"flag"` still sends the alert but tags it `⚠️ NEWS: …`. |
+| `logging.alerts_csv` / `logging.record_file` / `logging.record_while_live` | Journal path, recorder path, and whether the raw feed is recorded while live. |
+| `telegram.allowed_chat_ids_env` | Name of the env var holding the allowed chat id(s). |
 
 ### Adding another 15-minute series (BTC, SPX, WTI, …)
 
@@ -328,8 +341,7 @@ milestone (this repository is yours; the licence is yours to choose).
 | Symptom | Fix |
 |---|---|
 | No alerts at all | `python -m k15m.main --mode probe` – are the feeds returning data? Check `PYTH_API_KEY`. |
-| "no price update for Ns" | The Pyth feed is stale – check the key and the network. Alerts are suppressed while stale. |
-| Kalshi websocket not connecting | Needs `KALSHI_API_KEY_ID` + `KALSHI_PRIVATE_KEY`; without them the bot falls back to REST polling (3 s). |
+| "no price update for Ns" | The Pyth feed is stale – check the key and the network. Alerts are suppressed while stale. || Kalshi websocket not connecting | Needs `KALSHI_API_KEY_ID` + `KALSHI_PRIVATE_KEY`; without them the bot falls back to REST polling (3 s). |
 | Kalshi returns 0 markets | The series ticker may be wrong, or the network blocks `external-api.kalshi.com`. Run `python scripts/probe_kalshi.py` and paste the output. |
 | Wrong price scale (1000× off) | The Pyth exponent was not resolved – check `pyth.symbol` in `config.yaml` against <https://pyth.dourolabs.app/v1/symbols>. |
 | No Telegram messages | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` in `.env`; the bot logs "no PYTH_API_KEY configured" style warnings at startup. |
@@ -359,7 +371,7 @@ scripts/
 deploy/
   setup_ubuntu.sh   one-shot Ubuntu VPS setup
   k15m.service      systemd unit
-tests/              pytest suite (36 tests)
+tests/              pytest suite (48 tests)
 ```
 
 Run the tests with `./.venv/bin/python -m pytest -q`.

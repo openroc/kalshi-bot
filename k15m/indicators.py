@@ -77,12 +77,12 @@ class PriceSeries:
                 break
         return found
 
-    def min_since(self, ts: float) -> Optional[float]:
-        vals = [t.price for t in self._ticks if t.ts >= ts]
+    def min_since(self, ts: float, until: Optional[float] = None) -> Optional[float]:
+        vals = [t.price for t in self._ticks if t.ts >= ts and (until is None or t.ts <= until)]
         return min(vals) if vals else None
 
-    def max_since(self, ts: float) -> Optional[float]:
-        vals = [t.price for t in self._ticks if t.ts >= ts]
+    def max_since(self, ts: float, until: Optional[float] = None) -> Optional[float]:
+        vals = [t.price for t in self._ticks if t.ts >= ts and (until is None or t.ts <= until)]
         return max(vals) if vals else None
 
     def pct_change(self, window_s: float, now: float) -> Optional[float]:
@@ -91,9 +91,14 @@ class PriceSeries:
 
         Returns None when there is not enough history to measure the window
         (we must never silently treat "no data" as "0% move").
+
+        The "current" price is the newest tick at or before `now`, so a
+        replay never looks into the future.
         """
         past = self.price_at_or_before(now - window_s)
-        current = self.last_price()
+        current = self.price_at_or_before(now)
+        if current is None:
+            current = self.last_price()
         if past is None or current is None or past <= 0:
             return None
         return (current - past) / past * 100.0

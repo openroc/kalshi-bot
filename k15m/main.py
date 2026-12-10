@@ -52,9 +52,23 @@ def _setup_logging(level: str) -> None:
     logging.getLogger("aiohttp").setLevel(logging.WARNING)
 
 
-def _chat_ids() -> set:
+def _chat_ids(config: Optional[Config] = None) -> set:
+    """
+    Collect the chat ids that may run commands.
+
+    ``telegram.allowed_chat_ids_env`` in config.yaml lists the environment
+    variables to read (comma separated).  ``TELEGRAM_EXTRA_CHAT_IDS`` is
+    always read as well, so extra recipients can be added without touching
+    the config file.
+    """
+    env_names = ["TELEGRAM_CHAT_ID", "TELEGRAM_EXTRA_CHAT_IDS"]
+    if config is not None:
+        configured = str(config.get("telegram.allowed_chat_ids_env", "") or "")
+        names = [name.strip() for name in configured.replace(";", ",").split(",") if name.strip()]
+        if names:
+            env_names = names + [name for name in env_names if name not in names]
     ids = set()
-    for env_name in ("TELEGRAM_CHAT_ID", "TELEGRAM_EXTRA_CHAT_IDS"):
+    for env_name in env_names:
         raw = os.getenv(env_name, "")
         for part in str(raw).replace(";", ",").split(","):
             part = part.strip()
@@ -73,7 +87,7 @@ def _make_telegram(config: Config, dry_run: bool):
     if not token:
         log.warning("TELEGRAM_BOT_TOKEN is not set - alerts will only be logged locally")
         return None
-    ids = _chat_ids()
+    ids = _chat_ids(config)
     if not ids:
         log.warning("TELEGRAM_CHAT_ID is not set - alerts will only be logged locally")
         return None
@@ -163,6 +177,14 @@ def build_command_handler(engine: Engine, config: Config, settings: SettingsStor
                 if asset not in engine.assets:
                     await reply(f"Unknown asset '{asset}'. Known: {', '.join(engine.assets)}")
                     return
+                # A setup that is switched off in config.yaml cannot be
+                # enabled from Telegram - say so instead of lying.
+                if enabled and not config.setup_cfg(asset, setup).get("enabled", False):
+                    await reply(
+                        f"{asset} · {setup} is disabled in config.yaml. "
+                        "Set 'enabled: true' for that setup in the config file and restart."
+                    )
+                    return
                 settings.set_setup_state(asset, setup, enabled)
                 await reply(f"{asset} · {setup} is now {'ON' if enabled else 'OFF'}.")
                 return
@@ -208,7 +230,7 @@ async def run_live(args: argparse.Namespace) -> int:
 
     settings = SettingsStore(args.settings)
     config = Config.load(args.config, settings=settings)
-    logbook = Logbook(args.logbook)
+    logbook = Logbook(args.logbook or str(config.get("logging.alerts_csv", "logs/alerts.csv")))
     telegram = _make_telegram(config, args.dry_run)
     dry_run = args.dry_run or args.mode == "paper"
 
@@ -220,7 +242,11 @@ async def run_live(args: argparse.Namespace) -> int:
         dry_run=dry_run,
     )
 
-    recorder = Recorder(args.record) if args.record else None
+    # The recorder can be switched on from config.yaml (logging section).
+    record_path = args.record
+    if not record_path and config.get("logging.record_while_live", False):
+        record_path = str(config.get("logging.record_file", "logs/session.jsonl"))
+    recorder = Recorder(record_path) if record_path else None
 
     async with aiohttp.ClientSession() as session:
         # ---------------- Pyth feeds ---------------------------------
@@ -240,6 +266,8 @@ async def run_live(args: argparse.Namespace) -> int:
                 api_key=api_key,
                 on_price=(lambda a, ts, price: recorder.pyth(a, ts, price)) if recorder else None,
                 history_file=str(Path(args.data_dir) / f"price_{asset}.csv"),
+                history_max_rows=int(pyth_cfg.get("history_max_rows", 200_000)),
+                history_max_age_s=float(pyth_cfg.get("history_max_age_s", 48 * 3600)),
             )
             feeds[asset] = feed
             engine.series[asset] = feed.series
@@ -288,28 +316,41 @@ async def run_live(args: argparse.Namespace) -> int:
         # ---------------- main loop ----------------------------------
         interval = float(config.get("loop_interval_s", 1.0))
         last_macro = 0.0
+        errors = 0
         log.info("running in %s mode (interval %.1fs)", "paper" if dry_run else "live", interval)
         try:
             while True:
                 now = time.time()
-                for asset, manager in managers.items():
-                    if manager.current:
-                        engine.set_contract(asset, manager.current)
-                tickers = {m.ticker for m in managers.values() if m.current}
-                if tickers:
-                    stream.set_subscriptions(tickers)
+                try:
+                    for asset, manager in managers.items():
+                        if manager.current:
+                            engine.set_contract(asset, manager.current)
+                    tickers = {m.ticker for m in managers.values() if m.current}
+                    if tickers:
+                        stream.set_subscriptions(tickers)
 
-                await engine.tick(now)
-                await engine.check_open_alerts(now)
-                await engine.check_health(now)
+                    await engine.tick(now)
+                    await engine.check_open_alerts(now)
+                    await engine.check_health(now)
 
-                if macro and (now - last_macro) > 60:
-                    last_macro = now
-                    for name, provider in macro.items():
-                        try:
-                            await provider.refresh()
-                        except Exception as exc:  # noqa: BLE001
-                            log.debug("macro refresh %s failed: %s", name, exc)
+                    if macro and (now - last_macro) > 60:
+                        last_macro = now
+                        for name, provider in macro.items():
+                            try:
+                                await provider.refresh()
+                            except Exception as exc:  # noqa: BLE001
+                                log.debug("macro refresh %s failed: %s", name, exc)
+                    errors = 0
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    # One bad evaluation must never take the whole bot down.
+                    errors += 1
+                    log.exception("error in the evaluation loop (%d in a row)", errors)
+                    if errors >= 10:
+                        log.error("10 consecutive loop errors - sleeping 30s before retrying")
+                        await asyncio.sleep(30)
+                        errors = 0
 
                 await asyncio.sleep(interval)
         except (KeyboardInterrupt, asyncio.CancelledError):
@@ -331,7 +372,7 @@ async def run_live(args: argparse.Namespace) -> int:
 async def run_replay(args: argparse.Namespace) -> int:
     settings = SettingsStore(args.settings)
     config = Config.load(args.config, settings=settings)
-    logbook = Logbook(args.logbook)
+    logbook = Logbook(args.logbook or str(config.get("logging.alerts_csv", "logs/alerts.csv")))
 
     class _Printer:
         async def send(self, text: str, chat_id: Optional[int] = None) -> bool:
@@ -400,14 +441,16 @@ async def _probe(args: argparse.Namespace) -> int:
 # ------------------------------------------------------------------- main
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Kalshi 15-minute metals alert bot (alerts only).")
-    parser.add_argument("--mode", default="live",
+    parser.add_argument("--mode", default=None,
                         choices=["live", "paper", "replay", "demo", "probe"],
                         help="live = real feeds, paper = real feeds but no Telegram, "
                              "replay = recorded file, demo = write a synthetic session, "
-                             "probe = print feed diagnostics")
+                             "probe = print feed diagnostics "
+                             "(default: the 'mode' value from config.yaml)")
     parser.add_argument("--config", default="config.yaml", help="path to config.yaml")
     parser.add_argument("--settings", default="data/settings.json", help="path to the runtime settings file")
-    parser.add_argument("--logbook", default="logs/alerts.csv", help="path of the CSV alert journal")
+    parser.add_argument("--logbook", default=None,
+                        help="path of the CSV alert journal (default: logging.alerts_csv from config.yaml)")
     parser.add_argument("--replay", default=None, help="session file to replay (or to write in demo mode)")
     parser.add_argument("--record", default=None, help="write the raw feed to this JSONL file while running")
     parser.add_argument("--data-dir", default="data", help="folder for price history and settings")
@@ -417,9 +460,26 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_mode(args: argparse.Namespace) -> str:
+    """The run mode: --mode wins, otherwise the 'mode' key from config.yaml."""
+    if args.mode:
+        return args.mode
+    try:
+        config = Config.load(args.config, settings=None)
+    except FileNotFoundError:
+        log.warning("config file %s not found - falling back to live mode", args.config)
+        return "live"
+    mode = str(config.get("mode", "live") or "live").strip().lower()
+    if mode not in ("live", "paper", "replay", "demo", "probe"):
+        log.warning("unknown mode %r in %s - using live", mode, args.config)
+        return "live"
+    return mode
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     _setup_logging(args.log_level)
+    args.mode = _resolve_mode(args)
 
     if args.mode == "demo":
         return run_demo(args)

@@ -87,6 +87,8 @@ class PythFeed:
         api_key: Optional[str] = None,
         on_price: Optional[PriceCallback] = None,
         history_file: Optional[str] = None,
+        history_max_rows: int = 200_000,
+        history_max_age_s: float = 48 * 3600.0,
     ) -> None:
         self.asset = asset
         self.cfg = pyth_cfg or {}
@@ -98,6 +100,8 @@ class PythFeed:
         self.api_key = api_key or os.getenv("PYTH_API_KEY")
         self.on_price = on_price
         self.history_file = Path(history_file) if history_file else None
+        self.history_max_rows = max(1000, int(history_max_rows))
+        self.history_max_age_s = float(history_max_age_s)
 
         self.series = PriceSeries()
         self.meta: Optional[FeedMeta] = None
@@ -107,6 +111,8 @@ class PythFeed:
         self._tasks: List[asyncio.Task] = []
         self._stopping = False
         self._history_buffer: List[str] = []
+        self._history_rows = 0
+        self._ws_index = 0
 
     # ---------------------------------------------------------- metadata
     async def resolve_meta(self, session: aiohttp.ClientSession) -> Optional[FeedMeta]:
@@ -221,16 +227,16 @@ class PythFeed:
                 await asyncio.sleep(delay)
                 delay = min(delay * 1.5, 60.0)
                 continue
-            url = self.ws_urls[self._ws_index % len(self.ws_urls)] if hasattr(self, "_ws_index") else self.ws_urls[0]
-            if not hasattr(self, "_ws_index"):
-                self._ws_index = 0
+            # Rotate over the Lazer hosts so one broken host cannot block
+            # the feed forever.
+            url = self.ws_urls[self._ws_index % len(self.ws_urls)]
+            self._ws_index = (self._ws_index + 1) % len(self.ws_urls)
             try:
                 headers = {"Authorization": f"Bearer {self.api_key}"}
                 async with websockets.connect(
                     url, additional_headers=headers, ping_interval=20, ping_timeout=20
                 ) as ws:
                     self.connected = True
-                    self._ws_index = (self._ws_index + 1) % len(self.ws_urls)
                     delay = 3.0
                     log.info("[%s] Pyth Lazer websocket connected (%s)", self.asset, url)
                     await self._send_subscribe(ws)
@@ -283,8 +289,12 @@ class PythFeed:
         for feed in parsed.get("priceFeeds", []) or []:
             if not isinstance(feed, dict):
                 continue
-            if self.meta and self.meta.lazer_id is not None and feed.get("priceFeedId") != self.meta.lazer_id:
-                continue
+            # The catalogue stores the Lazer id as an int, the stream may
+            # send it as a string -> compare as text, otherwise every price
+            # is silently dropped.
+            if self.meta and self.meta.lazer_id is not None:
+                if str(feed.get("priceFeedId")) != str(self.meta.lazer_id):
+                    continue
             value = self._price_value(feed.get("price"))
             if value is None:
                 continue
@@ -338,10 +348,16 @@ class PythFeed:
 
     # ------------------------------------------------------------- misc
     def load_history(self) -> None:
-        """Load previously recorded ticks so the 1H EMA warms up over restarts."""
+        """
+        Load previously recorded ticks so the 1H EMA warms up over restarts.
+
+        The file is trimmed to the configured age/row limits while it is
+        read, otherwise it would grow forever (a 200ms feed writes ~400k
+        rows per day).
+        """
         if not self.history_file or not self.history_file.exists():
             return
-        rows = 0
+        rows: List[Tuple[float, float]] = []
         try:
             with self.history_file.open("r", encoding="utf-8") as fh:
                 for line in fh:
@@ -350,15 +366,44 @@ class PythFeed:
                         continue
                     try:
                         ts_s, price_s = line.split(",")[:2]
-                        self.series.add(float(ts_s), float(price_s))
-                        rows += 1
+                        rows.append((float(ts_s), float(price_s)))
                     except ValueError:
                         continue
         except OSError as exc:
             log.warning("[%s] could not load price history: %s", self.asset, exc)
             return
-        if rows:
-            log.info("[%s] loaded %d historical ticks from %s", self.asset, rows, self.history_file)
+        if not rows:
+            return
+
+        cutoff = time.time() - self.history_max_age_s
+        rows = [row for row in rows if row[0] >= cutoff]
+        if len(rows) > self.history_max_rows:
+            rows = rows[-self.history_max_rows:]
+        for ts, price in rows:
+            self.series.add(ts, price)
+        self._history_rows = len(rows)
+        self._rewrite_history(rows)
+        log.info("[%s] loaded %d historical ticks from %s", self.asset, len(rows), self.history_file)
+
+    def _rewrite_history(self, rows: List[Tuple[float, float]]) -> None:
+        """Replace the history file with the given rows (atomic)."""
+        if not self.history_file:
+            return
+        tmp = self.history_file.with_suffix(".tmp")
+        try:
+            self.history_file.parent.mkdir(parents=True, exist_ok=True)
+            with tmp.open("w", encoding="utf-8") as fh:
+                for ts, price in rows:
+                    fh.write(f"{ts:.3f},{price:.8f}\n")
+            os.replace(tmp, self.history_file)
+            self._history_rows = len(rows)
+        except OSError as exc:
+            log.warning("[%s] could not rewrite price history: %s", self.asset, exc)
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
 
     def _record_history(self, ts: float, price: float) -> None:
         if not self.history_file:
@@ -374,10 +419,39 @@ class PythFeed:
             self.history_file.parent.mkdir(parents=True, exist_ok=True)
             with self.history_file.open("a", encoding="utf-8") as fh:
                 fh.writelines(self._history_buffer)
+            self._history_rows += len(self._history_buffer)
         except OSError as exc:
             log.warning("[%s] could not write price history: %s", self.asset, exc)
         finally:
             self._history_buffer.clear()
+        # Keep the file bounded: once it is well past the limit, rewrite it
+        # with the newest rows only.
+        if self._history_rows > self.history_max_rows * 1.5:
+            self._trim_history()
+
+    def _trim_history(self) -> None:
+        """Rewrite the history file with the newest rows only."""
+        if not self.history_file or not self.history_file.exists():
+            return
+        rows: List[Tuple[float, float]] = []
+        try:
+            with self.history_file.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ts_s, price_s = line.split(",")[:2]
+                        rows.append((float(ts_s), float(price_s)))
+                    except ValueError:
+                        continue
+        except OSError:
+            return
+        cutoff = time.time() - self.history_max_age_s
+        rows = [row for row in rows if row[0] >= cutoff]
+        if len(rows) > self.history_max_rows:
+            rows = rows[-self.history_max_rows:]
+        self._rewrite_history(rows)
 
     def _apply(self, price: float, ts: float) -> None:
         self.series.add(ts, price)
