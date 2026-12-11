@@ -139,6 +139,11 @@ class Engine:
         # Health messages are rate limited so a dead feed does not spam us.
         self._health_state: Dict[str, str] = {}
         self._health_last: Dict[str, float] = {}
+        # Live mode attaches the Kalshi client: when it is attached we also
+        # watch the market feed (a dead Kalshi feed means no alerts at all).
+        self.kalshi_attached = False
+        self.kalshi_error: Optional[str] = None
+        self._contract_missing_since: Dict[str, float] = {}
         # Open alerts, keyed like _fired_at.
         self._active: Dict[str, ActiveAlert] = {}
 
@@ -183,6 +188,7 @@ class Engine:
             return
         self.contracts[asset] = contract
         self._contract_by_ticker[contract.ticker] = contract
+        self._contract_missing_since.pop(asset, None)
 
     def contract_by_ticker(self, ticker: str) -> Optional[Contract]:
         """A contract we already know about (used to update it in place)."""
@@ -373,33 +379,60 @@ class Engine:
 
         One message per state change (plus a 10 minute re-notification), so a
         long outage does not flood the chat.
+
+        Both sides are watched, because both can stop every alert: the price
+        feed (Pyth) and the market feed (Kalshi).  The message always names
+        the cause - "no price data" without saying *why* is useless at 3am.
         """
         stale_after = float(self.config.get("pyth.stale_after_s", 90) or 90)
         for asset in self.assets:
+            # ---- the price feed -------------------------------------
             feed = self.feeds.get(asset)
             problem: Optional[str] = None
             if feed is not None:
                 age = feed.stale_seconds(now)
+                reason = getattr(feed, "last_error", None)
                 if age is None:
                     problem = "no price data received yet"
                 elif age > stale_after:
                     problem = f"no price update for {int(age)}s"
-                elif not getattr(feed, "connected", True) and getattr(feed, "last_error", None):
-                    problem = f"feed disconnected: {feed.last_error}"
-            if problem is None:
-                self._health_state.pop(f"pyth:{asset}", None)
+                elif not getattr(feed, "connected", True) and reason:
+                    problem = f"feed disconnected: {reason}"
+                if problem and reason and "disconnected" not in problem:
+                    problem = f"{problem} ({reason})"
+            await self._health_send(f"pyth:{asset}", asset, problem, now)
+
+            # ---- the market feed ------------------------------------
+            if not self.kalshi_attached:
                 continue
-            key = f"pyth:{asset}"
-            previous = self._health_state.get(key)
-            last_sent = self._health_last.get(key, 0.0)
-            if previous == problem and (now - last_sent) < 600:
-                continue
-            self._health_state[key] = problem
-            self._health_last[key] = now
-            await self._send(
-                f"⚠️ <b>Health alert</b> - {self.asset_label(asset)} feed problem: {problem}. "
-                f"Alerts for this asset are paused until data resumes."
-            )
+            if self.contracts.get(asset) is None:
+                since = self._contract_missing_since.setdefault(asset, now)
+                if (now - since) >= 60:
+                    reason = self.kalshi_error or "no market data returned"
+                    await self._health_send(
+                        f"kalshi:{asset}", asset, f"no contract data from Kalshi ({reason})", now
+                    )
+                else:
+                    self._health_state.pop(f"kalshi:{asset}", None)
+            else:
+                self._contract_missing_since.pop(asset, None)
+                self._health_state.pop(f"kalshi:{asset}", None)
+
+    async def _health_send(self, key: str, asset: str, problem: Optional[str], now: float) -> None:
+        """Send (and rate limit) one health message for a feed."""
+        if problem is None:
+            self._health_state.pop(key, None)
+            return
+        previous = self._health_state.get(key)
+        last_sent = self._health_last.get(key, 0.0)
+        if previous == problem and (now - last_sent) < 600:
+            return
+        self._health_state[key] = problem
+        self._health_last[key] = now
+        await self._send(
+            f"⚠️ <b>Health alert</b> - {self.asset_label(asset)} feed problem: {problem}. "
+            f"Alerts for this asset are paused until data resumes."
+        )
 
     # =================================================================
     # main evaluation

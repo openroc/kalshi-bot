@@ -34,8 +34,9 @@ Optional **filters** (each on/off; when on, **all** of them must agree):
 
 **Reliability:** one alert per setup per contract window (cooldown), plus a
 per-asset cooldown and an hourly cap; a Telegram health message when a feed
-disconnects or goes stale; trading-hours gating so you never get a false
-alert from a closed market.
+disconnects or goes stale — naming the cause (missing key, timeout, …) on both
+sides (price feed *and* market feed), since either one stops every alert;
+trading-hours gating so you never get a false alert from a closed market.
 
 **Journal:** every alert is written to `logs/alerts.csv` with the odds at the
 alert, at take-profit and at expiry, the settlement price and the outcome.
@@ -341,6 +342,9 @@ milestone (this repository is yours; the licence is yours to choose).
 | Symptom | Fix |
 |---|---|
 | No alerts at all | `python -m k15m.main --mode probe` – are the feeds returning data? Check `PYTH_API_KEY`. |
+| "no price data received yet (no PYTH_API_KEY configured …)" | The feed has no credentials. A free key: <https://app.pyth.com>. |
+| "no contract data from Kalshi (TimeoutError())" | The Kalshi API is unreachable from this machine (or the series ticker is wrong). Run `python scripts/probe_kalshi.py`. |
+| "Kalshi websocket needs API key headers …" | Optional. Without a Kalshi key the bot polls the REST API every 3 s instead of the ~50 ms websocket. Only the speed changes. |
 | "no price update for Ns" | The Pyth feed is stale – check the key and the network. Alerts are suppressed while stale. || Kalshi websocket not connecting | Needs `KALSHI_API_KEY_ID` + `KALSHI_PRIVATE_KEY`; without them the bot falls back to REST polling (3 s). |
 | Kalshi returns 0 markets | The series ticker may be wrong, or the network blocks `external-api.kalshi.com`. Run `python scripts/probe_kalshi.py` and paste the output. |
 | Wrong price scale (1000× off) | The Pyth exponent was not resolved – check `pyth.symbol` in `config.yaml` against <https://pyth.dourolabs.app/v1/symbols>. |

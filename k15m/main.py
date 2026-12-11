@@ -279,6 +279,9 @@ async def run_live(args: argparse.Namespace) -> int:
         client = KalshiClient(kalshi_cfg, session)
         book = MarketBook()
         stream = KalshiStream(client, book)
+        # The engine watches the market feed too (a dead Kalshi feed means
+        # no contracts, so no alerts at all).
+        engine.kalshi_attached = True
         managers: Dict[str, ContractManager] = {}
         for asset in engine.assets:
             manager = ContractManager(
@@ -325,6 +328,7 @@ async def run_live(args: argparse.Namespace) -> int:
                     for asset, manager in managers.items():
                         if manager.current:
                             engine.set_contract(asset, manager.current)
+                    engine.kalshi_error = client.last_error
                     tickers = {m.ticker for m in managers.values() if m.current}
                     if tickers:
                         stream.set_subscriptions(tickers)

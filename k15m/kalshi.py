@@ -261,6 +261,10 @@ class KalshiClient:
         self.signer = load_signer_from_env()
         self.bearer = os.getenv("KALSHI_BEARER_TOKEN") or None
         self._req_id = 0
+        # Last transport error, so the health check can tell the user *why*
+        # there is no market data instead of staying silent.
+        self.last_error: Optional[str] = None
+        self._last_error_log = 0.0
 
     # --------------------------------------------------------------- get
     def _headers(self, path: str) -> Dict[str, str]:
@@ -289,8 +293,19 @@ class KalshiClient:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
-            log.debug("Kalshi GET %s failed: %s", path, exc)
+            # Some aiohttp errors carry an empty message - keep the type.
+            detail = str(exc) or repr(exc)
+            self.last_error = detail
+            # A dead network is worth a warning - but only once a minute,
+            # otherwise the log is flooded with the same line.
+            now = time.time()
+            if (now - self._last_error_log) > 60:
+                self._last_error_log = now
+                log.warning("Kalshi GET %s failed: %s", path, detail)
+            else:
+                log.debug("Kalshi GET %s failed: %s", path, detail)
             return {}
+        self.last_error = None
         return payload if isinstance(payload, dict) else {}
 
     async def get_markets(self, series_ticker: str, status: str = "open", limit: int = 100) -> List[Dict[str, Any]]:
@@ -461,6 +476,7 @@ class KalshiStream:
         self._subscribed: Set[str] = set()
         self._sent_tickers: Set[str] = set()
         self._req_id = 0
+        self._no_key_warned = False
         self._task: Optional[asyncio.Task] = None
         self._stopping = False
         self.connected = False
@@ -498,10 +514,17 @@ class KalshiStream:
         while not self._stopping:
             headers = self._handshake_headers()
             if not headers:
-                log.warning(
-                    "Kalshi websocket requires API key headers (KALSHI_API_KEY_ID + KALSHI_PRIVATE_KEY). "
-                    "Falling back to REST polling."
-                )
+                # The websocket handshake needs a signed key.  Without one it
+                # can never succeed, so say it ONCE and leave the REST
+                # polling to do the work (it works keyless).
+                if not self._no_key_warned:
+                    self._no_key_warned = True
+                    log.warning(
+                        "Kalshi websocket needs API key headers (KALSHI_API_KEY_ID + KALSHI_PRIVATE_KEY); "
+                        "continuing with REST polling (3s). This is optional - the key only buys faster updates."
+                    )
+                if not self.client.signer and not self.client.bearer:
+                    return
                 await asyncio.sleep(30)
                 continue
             try:
@@ -646,7 +669,9 @@ class ContractManager:
 
     async def start(self) -> None:
         self._stopping = False
-        await self.discover(force=True)
+        # Do NOT discover here: a blocked Kalshi host would delay the start
+        # of the bot by the full HTTP timeout per asset.  The poll loop
+        # discovers the contract a few seconds later.
         self._task = asyncio.create_task(self._poll_loop(), name=f"kalshi-poll-{self.asset}")
 
     async def stop(self) -> None:

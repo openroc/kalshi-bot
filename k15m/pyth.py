@@ -194,9 +194,12 @@ class PythFeed:
         if not await self.resolve_meta(session):
             return
         if not self.api_key:
+            # Remember *why* there are no prices, so the health message can
+            # name the cause instead of saying "no data".
+            self.last_error = "no PYTH_API_KEY configured (free key at https://app.pyth.com)"
             log.warning(
-                "[%s] no PYTH_API_KEY configured -- Pyth prices need a free key since 2026-07-31 "
-                "(https://app.pyth.com). The feed will retry in the background.", self.asset
+                "[%s] %s -- Pyth prices need a free key since 2026-07-31. "
+                "The feed will retry in the background.", self.asset, self.last_error
             )
         self._stopping = False
         if self.transport == "hermes_rest":
