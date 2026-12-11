@@ -35,6 +35,10 @@ pyth:
   # If no price tick arrives for this long, the feed is considered stale
   # and alerts are suppressed (plus a health message is sent).
   stale_after_s: 90
+  # After a restart the websocket needs a moment to connect.  For this
+  # many seconds the bot stays quiet instead of reporting the price file
+  # from the previous run as "no price update for 359s".
+  startup_grace_s: 60
   # Fallback REST poll interval used when the websocket is unavailable.
   rest_poll_interval_s: 5.0
   # The price history file (data/price_<asset>.csv) is trimmed to these

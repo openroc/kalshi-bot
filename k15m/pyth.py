@@ -108,6 +108,11 @@ class PythFeed:
         self.connected = False
         self.last_message_ts = 0.0
         self.last_error: Optional[str] = None
+        # Timestamp of the last *live* tick (history loaded from disk does
+        # NOT count - otherwise a restart looks like a dead feed).
+        self.last_live_ts = 0.0
+        # When the feed was started - used for the startup grace period.
+        self.started_at = 0.0
         self._tasks: List[asyncio.Task] = []
         self._stopping = False
         self._history_buffer: List[str] = []
@@ -190,6 +195,7 @@ class PythFeed:
 
     # --------------------------------------------------------- lifecycle
     async def start(self, session: aiohttp.ClientSession) -> None:
+        self.started_at = time.time()
         self.load_history()
         if not await self.resolve_meta(session):
             return
@@ -484,6 +490,9 @@ class PythFeed:
     def _apply(self, price: float, ts: float) -> None:
         self.series.add(ts, price)
         self.last_message_ts = time.time()
+        # Only a *live* tick counts towards freshness.  Ticks restored from
+        # the history file must not make a restarted feed look healthy.
+        self.last_live_ts = max(self.last_live_ts, float(ts))
         # A fresh price clears any earlier transport/entitlement error.
         self.last_error = None
         self._record_history(ts, price)
@@ -492,7 +501,25 @@ class PythFeed:
 
     # ------------------------------------------------------------ status
     def stale_seconds(self, now: Optional[float] = None) -> Optional[float]:
-        return self.series.stale_seconds(now if now is not None else time.time())
+        """
+        Age of the last LIVE price tick.
+
+        Returns None when no live tick has arrived yet.  Ticks that were
+        restored from the history file are ignored on purpose: after a
+        restart the old file would otherwise look like a feed that has
+        been dead for minutes.
+        """
+        if not self.last_live_ts:
+            return None
+        current = now if now is not None else time.time()
+        return max(0.0, current - self.last_live_ts)
+
+    def uptime_seconds(self, now: Optional[float] = None) -> float:
+        """Seconds since the feed was started (0 when it was never started)."""
+        if not self.started_at:
+            return 0.0
+        current = now if now is not None else time.time()
+        return max(0.0, current - self.started_at)
 
     def is_stale(self, now: Optional[float] = None) -> bool:
         stale = self.stale_seconds(now)

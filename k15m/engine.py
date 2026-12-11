@@ -385,6 +385,7 @@ class Engine:
         the cause - "no price data" without saying *why* is useless at 3am.
         """
         stale_after = float(self.config.get("pyth.stale_after_s", 90) or 90)
+        startup_grace = float(self.config.get("pyth.startup_grace_s", 60) or 60)
         for asset in self.assets:
             # ---- the price feed -------------------------------------
             feed = self.feeds.get(asset)
@@ -392,8 +393,18 @@ class Engine:
             if feed is not None:
                 age = feed.stale_seconds(now)
                 reason = getattr(feed, "last_error", None)
+                uptime = float(getattr(feed, "uptime_seconds", lambda _n=None: 0.0)(now))
                 if age is None:
-                    problem = "no price data received yet"
+                    # No live tick yet.  Right after a restart the websocket
+                    # still has to connect, so stay quiet for a moment -
+                    # unless there is a hard error (missing key, denied
+                    # entitlement) that will not fix itself.
+                    if uptime < startup_grace and not reason:
+                        problem = None
+                    elif uptime >= startup_grace:
+                        problem = f"no price data received yet (started {int(uptime)}s ago)"
+                    else:
+                        problem = "no price data received yet"
                 elif age > stale_after:
                     problem = f"no price update for {int(age)}s"
                 elif not getattr(feed, "connected", True) and reason:

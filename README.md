@@ -79,8 +79,13 @@ gated behind the `pyth-indices` entitlement group:
 | `Metal.XAU/USD` (spot gold) | 346 | ✅ works |
 | `Metal.XAG/USD` (spot silver) | 345 | ✅ works |
 
-`config.yaml` therefore ships with the **spot** feeds. The bot names the
-reason in its health message when a feed is refused, e.g.
+`config.yaml` therefore ships with the **spot** feeds. Your key's own grant
+list (shown on <https://app.pyth.com>) is the authoritative answer for what
+you can read – check it before adding a new series. A typical free key
+covers `Metal.XAU/USD`, `Metal.XAG/USD`, the `Crypto.*` pairs, `FX.*` and
+`Equity.US.*`, but not the `Metal.Index.*` feeds.
+
+The bot names the reason in its health message when a feed is refused, e.g.
 
 ```
 GOLD 15M feed problem: Not entitled: feed 3153 (… requires access to
@@ -220,6 +225,7 @@ feed glitches; `trading_hours.windows` gates the session (UTC by default).
 |---|---|
 | `mode` | Default run mode (`live` / `paper` / `replay`). The CLI `--mode` overrides it; with no `--mode` the config value is used. |
 | `pyth.stale_after_s` | If no price tick arrives for this long the feed is stale. **Alerts are suppressed for that asset** (a stale price is treated as "no data", never as a 0 % move) and a health message is sent. |
+| `pyth.startup_grace_s` | Quiet period after a restart (default 60 s) while the websocket connects. Without it the bot would read the price file of the previous run and claim "no price update for 359s" one second after starting. A hard error (missing key, denied entitlement) is reported even inside the grace period. |
 | `pyth.history_max_rows` / `pyth.history_max_age_s` | Bounds on the price-history file (`data/price_<asset>.csv`). A 200 ms feed writes ~400 k rows/day, so the file is trimmed on write. |
 | `risk.min_contract_volume` | Liquidity gate: only fire an alert when the contract has traded at least this many contracts (`0` = no gate). |
 | `news_calendar.mode` | `"pause"` suppresses alerts near a high-impact USD event, `"flag"` still sends the alert but tags it `⚠️ NEWS: …`. |
@@ -388,6 +394,7 @@ milestone (this repository is yours; the licence is yours to choose).
 | "no contract data from Kalshi (TimeoutError())" | The Kalshi API is unreachable from this machine (or the series ticker is wrong). Run `python scripts/probe_kalshi.py`. |
 | "Kalshi websocket needs API key headers …" | Optional. Without a Kalshi key the bot polls the REST API every 3 s instead of the ~50 ms websocket. Only the speed changes. |
 | "no price update for Ns" | The Pyth feed is stale – check the key and the network. Alerts are suppressed while stale. || Kalshi websocket not connecting | Needs `KALSHI_API_KEY_ID` + `KALSHI_PRIVATE_KEY`; without them the bot falls back to REST polling (3 s). |
+| "no price update for 359s" right after a restart | Older versions read the price file of the previous run as live data. Current versions ignore restored ticks and stay quiet for `pyth.startup_grace_s` (60 s). If it persists, the feed really is dead. |
 | Kalshi returns 0 markets | The series ticker may be wrong, or the network blocks `external-api.kalshi.com`. Run `python scripts/probe_kalshi.py` and paste the output. |
 | Wrong price scale (1000× off) | The Pyth exponent was not resolved – check `pyth.symbol` in `config.yaml` against <https://pyth.dourolabs.app/v1/symbols>. |
 | No Telegram messages | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` in `.env`; the bot logs "no PYTH_API_KEY configured" style warnings at startup. |
