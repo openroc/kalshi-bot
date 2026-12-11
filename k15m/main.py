@@ -293,7 +293,10 @@ async def run_live(args: argparse.Namespace) -> int:
                     reason,
                 )
             else:
-                log.info("Kalshi API reachable from this host")
+                log.info(
+                    "Kalshi API reachable from this host%s",
+                    f" (via proxy {client.proxy})" if client.proxy else "",
+                )
 
         asyncio.create_task(_kalshi_preflight())
         # The engine watches the market feed too (a dead Kalshi feed means

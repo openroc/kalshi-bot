@@ -33,6 +33,7 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set
 
 import aiohttp
@@ -44,6 +45,30 @@ FORBIDDEN_PATH_FRAGMENTS = ("order", "portfolio", "cancel", "fcm", "create_batch
 
 class ReadOnlyViolation(RuntimeError):
     """Raised if something ever tries to hit a non read-only Kalshi endpoint."""
+
+
+PROXY_SCHEMES = ("http://", "https://", "socks5://", "socks5h://", "socks4://")
+
+
+def normalize_proxy(raw: Optional[str]) -> Optional[str]:
+    """
+    Clean up a proxy URL and check that it is usable.
+
+    * "sock5://" is a common typo for "socks5://" - fix it.
+    * aiohttp only speaks HTTP CONNECT, so the proxy has to accept that
+      (Clash / v2ray "mixed" ports and sing-box do).
+    * the websocket client needs python-socks for a socks:// proxy; an
+      http:// proxy works out of the box.
+    """
+    value = (raw or "").strip()
+    if not value:
+        return None
+    if value.lower().startswith("sock5://"):
+        value = "socks5://" + value[len("sock5://"):]
+    scheme = value.split("://", 1)[0].lower()
+    if scheme not in [s.split("://")[0] for s in PROXY_SCHEMES]:
+        log.warning("Unknown proxy scheme %r - expected one of %s", scheme, ", ".join(PROXY_SCHEMES))
+    return value
 
 
 def describe_transport_error(exc: BaseException) -> str:
@@ -104,6 +129,32 @@ def to_cents(value: Any) -> Optional[int]:
     return int(round(number))
 
 
+def _quote_cents(value: Any) -> Optional[int]:
+    """
+    A price quote, in cents, or None when there is no quote.
+
+    The new Kalshi payloads quote every price as a dollars string
+    ("0.8700").  A quote of exactly 0 means "no market here", not "free",
+    so it is reported as missing - otherwise a missing quote would look
+    like a 0c ask and fire bogus alerts.
+    """
+    cents = to_cents(value)
+    if cents is None or cents <= 0:
+        return None
+    return cents
+
+
+def _price_cents(market: Dict[str, Any], *names: str) -> Optional[int]:
+    """Read the first usable price from a set of candidate field names."""
+    for name in names:
+        if name not in market:
+            continue
+        cents = _quote_cents(market.get(name))
+        if cents is not None:
+            return cents
+    return None
+
+
 def _to_float(value: Any) -> Optional[float]:
     if value is None:
         return None
@@ -113,6 +164,47 @@ def _to_float(value: Any) -> Optional[float]:
         return float(str(value).replace("$", "").replace(",", "").strip())
     except (TypeError, ValueError):
         return None
+
+
+def _parse_ts(value: Any) -> float:
+    """
+    Parse a Kalshi timestamp.
+
+    The API now returns ISO-8601 strings ("2026-12-11T09:45:00Z"), older
+    payloads used epoch seconds.  Both have to work, and a missing or
+    broken value must never raise - it would kill the discovery loop.
+    """
+    if value is None or value == "":
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    iso = text.replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(iso)
+    except ValueError:
+        parsed = None
+    if parsed is not None:
+        if parsed.tzinfo is None:
+            # A timestamp without an offset is UTC (that is how Kalshi
+            # writes them); never let the local timezone shift it.
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S",
+                "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            parsed = datetime.strptime(text, fmt)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.timestamp()
+        except ValueError:
+            continue
+    log.warning("could not parse Kalshi timestamp %r", text)
+    return 0.0
 
 
 @dataclass
@@ -172,10 +264,15 @@ _TARGET_RE = re.compile(r"(?:at least|above|over|target price[:\s]*)\s*\$?([0-9]
 
 def parse_target_price(market: Dict[str, Any]) -> Optional[float]:
     """Extract the strike ("Target Price") from a market payload."""
+    # The new payloads carry the strike as a number (floor_strike/cap_strike)
+    # and repeat it in the subtitle ("Target Price: $3,725.50").
     for key in ("target_price", "strike_price", "floor_strike", "cap_strike"):
         value = market.get(key)
-        if isinstance(value, (int, float)) and value > 0:
-            return float(value)
+        if value is None or isinstance(value, bool):
+            continue
+        number = _to_float(value)
+        if number and number > 0:
+            return number
     for key in ("yes_sub_title", "no_sub_title"):
         value = market.get(key)
         if isinstance(value, str):
@@ -194,28 +291,41 @@ def parse_target_price(market: Dict[str, Any]) -> Optional[float]:
     return None
 
 
-def parse_contract(market: Dict[str, Any]) -> Contract:
-    """Turn a raw Kalshi market dict into a Contract."""
+def parse_contract(market: Dict[str, Any], series_ticker: Optional[str] = None) -> Contract:
+    """
+    Turn a raw Kalshi market dict into a Contract.
+
+    The 2026 API returns ISO-8601 timestamps, dollar prices in
+    "*_dollars" fields and float volumes in "*_fp" fields; the older
+    payloads used epoch seconds, integer cent prices and plain "volume".
+    Both shapes are accepted here.
+
+    `series_ticker` is injected by the caller: the market payload itself
+    no longer carries it (only the /events payload does).
+    """
     ticker = str(market.get("ticker") or "")
     strike_minute = 0
     if "-" in ticker:
         tail = ticker.rsplit("-", 1)[-1]
         if tail.isdigit():
             strike_minute = int(tail)
+    volume = _to_float(market.get("volume_fp"))
+    if volume is None:
+        volume = _to_float(market.get("volume"))
     return Contract(
         ticker=ticker,
         event_ticker=str(market.get("event_ticker") or ""),
-        series_ticker=str(market.get("series_ticker") or ""),
+        series_ticker=str(market.get("series_ticker") or series_ticker or ""),
         title=str(market.get("title") or ""),
         target_price=parse_target_price(market),
-        open_time=float(market.get("open_time") or 0),
-        close_time=float(market.get("close_time") or 0),
-        yes_bid=to_cents(market.get("yes_bid")),
-        yes_ask=to_cents(market.get("yes_ask")),
-        no_bid=to_cents(market.get("no_bid")),
-        no_ask=to_cents(market.get("no_ask")),
-        last_price=to_cents(market.get("last_price") if market.get("last_price") is not None else market.get("price")),
-        volume=int(market.get("volume") or 0),
+        open_time=_parse_ts(market.get("open_time")),
+        close_time=_parse_ts(market.get("close_time")),
+        yes_bid=_price_cents(market, "yes_bid_dollars", "yes_bid"),
+        yes_ask=_price_cents(market, "yes_ask_dollars", "yes_ask"),
+        no_bid=_price_cents(market, "no_bid_dollars", "no_bid"),
+        no_ask=_price_cents(market, "no_ask_dollars", "no_ask"),
+        last_price=_price_cents(market, "last_price_dollars", "last_price", "price"),
+        volume=int(volume) if volume is not None else 0,
         status=str(market.get("status") or ""),
         rules=str(market.get("rules_primary") or market.get("rules") or ""),
         strike_minute=strike_minute,
@@ -287,9 +397,9 @@ class KalshiClient:
         self.base_url = str(self.cfg.get("base_url", "https://external-api.kalshi.com/trade-api/v2")).rstrip("/")
         # Optional proxy for networks that cannot reach Kalshi directly
         # (config `kalshi.proxy`, or the KALSHI_PROXY / HTTPS_PROXY env).
-        self.proxy = str(
-            self.cfg.get("proxy") or os.getenv("KALSHI_PROXY") or os.getenv("HTTPS_PROXY") or ""
-        ).strip() or None
+        self.proxy = normalize_proxy(
+            self.cfg.get("proxy") or os.getenv("KALSHI_PROXY") or os.getenv("HTTPS_PROXY")
+        )
         self.signer = load_signer_from_env()
         self.bearer = os.getenv("KALSHI_BEARER_TOKEN") or None
         self._req_id = 0
@@ -366,8 +476,13 @@ class KalshiClient:
             return reason
         return None
 
-    async def get_markets(self, series_ticker: str, status: str = "open", limit: int = 100) -> List[Dict[str, Any]]:
-        payload = await self._get("/markets", {"series_ticker": series_ticker, "status": status, "limit": limit})
+    async def get_markets(
+        self, series_ticker: str, status: Optional[str] = "open", limit: int = 100
+    ) -> List[Dict[str, Any]]:
+        params: Dict[str, Any] = {"series_ticker": series_ticker, "limit": limit}
+        if status:
+            params["status"] = status
+        payload = await self._get("/markets", params)
         markets = payload.get("markets") or []
         return [m for m in markets if isinstance(m, dict)]
 
@@ -469,11 +584,11 @@ class MarketBook:
         contract = self.contracts.get(ticker)
         if contract is None:
             return
-        yes_bid = to_cents(msg.get("yes_bid"))
-        yes_ask = to_cents(msg.get("yes_ask"))
-        no_bid = to_cents(msg.get("no_bid"))
-        no_ask = to_cents(msg.get("no_ask"))
-        last = to_cents(msg.get("last_price")) or to_cents(msg.get("price"))
+        yes_bid = _price_cents(msg, "yes_bid_dollars", "yes_bid")
+        yes_ask = _price_cents(msg, "yes_ask_dollars", "yes_ask")
+        no_bid = _price_cents(msg, "no_bid_dollars", "no_bid")
+        no_ask = _price_cents(msg, "no_ask_dollars", "no_ask")
+        last = _price_cents(msg, "last_price_dollars", "last_price", "price")
         if yes_bid is not None:
             contract.yes_bid = yes_bid
         if yes_ask is not None:
@@ -484,11 +599,12 @@ class MarketBook:
             contract.no_ask = no_ask
         if last is not None:
             contract.last_price = last
-        if msg.get("volume") is not None:
-            try:
-                contract.volume = int(float(msg.get("volume")))
-            except (TypeError, ValueError):
-                pass
+        for volume_key in ("volume_fp", "volume"):
+            if msg.get(volume_key) is not None:
+                volume = _to_float(msg.get(volume_key))
+                if volume is not None:
+                    contract.volume = int(volume)
+                    break
         contract.updated_ts = time.time()
 
     def apply_orderbook_snapshot(self, msg: Dict[str, Any], seq: Optional[int]) -> None:
@@ -615,6 +731,18 @@ class KalshiStream:
                             await self._send_subscribe(ws)
             except asyncio.CancelledError:
                 raise
+            except ImportError as exc:
+                # The websocket client cannot use a socks:// proxy without
+                # python-socks.  Say it once and keep the REST polling.
+                self.connected = False
+                self.last_error = (
+                    "websocket proxy needs python-socks (pip install python-socks[asyncio]) "
+                    "or use an http:// proxy instead"
+                )
+                if not getattr(self, "_proxy_warned", False):
+                    self._proxy_warned = True
+                    log.warning("Kalshi websocket: %s (%s)", self.last_error, exc)
+                await asyncio.sleep(60)
             except Exception as exc:  # noqa: BLE001
                 self.connected = False
                 self.last_error = describe_transport_error(exc)
@@ -762,27 +890,27 @@ class ContractManager:
 
         markets = await self.client.get_markets(self.series_ticker, status="open", limit=100)
         if not markets:
+            # Between two windows the "open" filter can come back empty.
+            # Ask for the whole series and pick the window ourselves.
+            markets = await self.client.get_markets(self.series_ticker, status=None, limit=100)
+        if not markets:
             markets = await self._events_fallback()
         if not markets:
             return self.current
 
-        candidates = [parse_contract(m) for m in markets if m.get("ticker")]
-        best_per_event: Dict[str, Contract] = {}
-        for contract in candidates:
-            key = contract.event_ticker or contract.ticker
-            existing = best_per_event.get(key)
-            if existing is None or contract.strike_minute > existing.strike_minute:
-                best_per_event[key] = contract
-
-        pool = list(best_per_event.values())
-        live = [c for c in pool if c.is_live(now)]
+        candidates = [parse_contract(m, self.series_ticker) for m in markets if m.get("ticker")]
+        # A market with quotes is a market we can actually trade against;
+        # an "initialized" one (the next window) has no prices yet.
+        live = [c for c in candidates if c.is_live(now) and (c.yes_ask is not None or c.yes_bid is not None)]
         if live:
-            chosen = min(live, key=lambda c: c.close_time)
+            chosen = min(live, key=lambda c: (c.close_time, -c.strike_minute))
         else:
-            upcoming = [c for c in pool if c.close_time > now]
+            # No live window: only switch to a future one once Kalshi has
+            # published its strike - before that there is nothing to alert on.
+            upcoming = [c for c in candidates if c.close_time > now and c.target_price]
             if not upcoming:
                 return self.current
-            chosen = min(upcoming, key=lambda c: c.close_time)
+            chosen = min(upcoming, key=lambda c: (c.close_time, -c.strike_minute))
 
         changed = self.current is None or chosen.ticker != self.current.ticker
         self.current = chosen
@@ -820,7 +948,7 @@ class ContractManager:
         raw = await self.client.get_market(self.current.ticker)
         if not raw:
             return self.current
-        updated = parse_contract(raw)
+        updated = parse_contract(raw, self.series_ticker)
         updated.strike_minute = self.current.strike_minute
         # Keep websocket-sourced book values when REST has none.
         if updated.yes_bid is None:

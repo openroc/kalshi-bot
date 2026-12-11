@@ -141,8 +141,46 @@ Two ways out:
    (or `kalshi.proxy:` in `config.yaml`). The proxy is used for the REST
    calls *and* the websocket.
 
+#### Which proxy URL to use
+
+The proxy value is a URL, and the **scheme decides how it is used**:
+
+| Value | REST (`/markets`) | WebSocket | Notes |
+|---|---|---|---|
+| `http://127.0.0.1:1080` | ✅ | ✅ | **Recommended.** Zero extra packages. The proxy port must accept `CONNECT` (Clash / v2ray "mixed" ports do). |
+| `socks5://127.0.0.1:1080` | ✅ | ⚠️ | REST works, but the websocket client needs `pip install "python-socks[asyncio]"`. Without it the bot logs *"websocket proxy needs python-socks … or use an http:// proxy instead"* and keeps polling over REST. |
+| `sock5://127.0.0.1:1080` | ✅ | ⚠️ | Typo for `socks5://` – the bot corrects it automatically and logs a warning. |
+
+The websocket needs a Kalshi API key anyway (it answers `HTTP 401` without
+one), and the REST fallback is fully keyless – so on a blocked network the
+`http://` form is the one that needs nothing else installed.
+
 Diagnose it with `python scripts/probe_kalshi.py` – it prints one line per
 host and says whether the network or the bot is at fault.
+
+#### The 2026 API payload shape
+
+Kalshi changed the market payload in 2026; the bot reads both the old and
+the new shape:
+
+| Field | Old payload | New payload (2026) |
+|---|---|---|
+| Timestamps | epoch seconds (`1000`) | ISO-8601 (`"2026-12-11T09:45:00Z"`) |
+| Prices | integer cents (`74`) | dollar strings (`"0.7400"` in `yes_bid_dollars` etc.) |
+| Strike | `yes_sub_title` | `floor_strike` + `no_sub_title` ("Target Price: $3,725.50") |
+| Volume | `volume` (int) | `volume_fp` (float string) |
+| `series_ticker` | present | **gone** from the market object – the bot injects it from the series it asked for |
+
+A quote of `0.0000` means "no market here", not "free" – the bot treats it
+as a missing quote instead of a 0c price.
+
+> **Settlement source.** Kalshi resolves these contracts against its own
+> Pyth feed (`Metal.Index.1OZGOLD/USD` for gold, `Metal.Index.SILVER/USD`
+> for silver), while this bot watches the spot feeds `Metal.XAU/USD` /
+> `Metal.XAG/USD` (the index feeds are behind a paid entitlement). The two
+> prices track each other closely but are not identical, so the bot's
+> "price above/below the target" test is a close approximation, not the
+> exact settlement input.
 
 ---
 
