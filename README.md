@@ -120,6 +120,30 @@ silver:
   kalshi.com → Settings → API Keys. The private key is one PEM string; keep
   the `\n` escapes in `.env` (see `.env.example`).
 
+### If Kalshi is unreachable from your machine
+
+Some networks cannot reach the Kalshi hosts at all – a mainland-China
+connection is the common case: DNS for `external-api.kalshi.com` resolves to
+a hijacked address and the TCP connection to port 443 is blackholed, so
+every request dies with `TimeoutError()` or "connection refused". The bot
+says so explicitly at startup:
+
+```
+Kalshi API unreachable from this host: connection timed out - this host
+cannot reach Kalshi (blocked network? run the bot on a VPS outside
+mainland China or set kalshi.proxy).
+```
+
+Two ways out:
+
+1. **Run it on a VPS outside the mainland** (recommended – `deploy/setup_ubuntu.sh`).
+2. **Use a local proxy** – put `KALSHI_PROXY=http://127.0.0.1:7890` in `.env`
+   (or `kalshi.proxy:` in `config.yaml`). The proxy is used for the REST
+   calls *and* the websocket.
+
+Diagnose it with `python scripts/probe_kalshi.py` – it prints one line per
+host and says whether the network or the bot is at fault.
+
 ---
 
 ## 3. Install
@@ -226,6 +250,7 @@ feed glitches; `trading_hours.windows` gates the session (UTC by default).
 | `mode` | Default run mode (`live` / `paper` / `replay`). The CLI `--mode` overrides it; with no `--mode` the config value is used. |
 | `pyth.stale_after_s` | If no price tick arrives for this long the feed is stale. **Alerts are suppressed for that asset** (a stale price is treated as "no data", never as a 0 % move) and a health message is sent. |
 | `pyth.startup_grace_s` | Quiet period after a restart (default 60 s) while the websocket connects. Without it the bot would read the price file of the previous run and claim "no price update for 359s" one second after starting. A hard error (missing key, denied entitlement) is reported even inside the grace period. |
+| `kalshi.proxy` | Optional HTTP/SOCKS proxy for the Kalshi REST + websocket calls (e.g. `"http://127.0.0.1:7890"`). Needed on networks that cannot reach Kalshi directly. `KALSHI_PROXY` / `HTTPS_PROXY` in `.env` override it. |
 | `pyth.history_max_rows` / `pyth.history_max_age_s` | Bounds on the price-history file (`data/price_<asset>.csv`). A 200 ms feed writes ~400 k rows/day, so the file is trimmed on write. |
 | `risk.min_contract_volume` | Liquidity gate: only fire an alert when the contract has traded at least this many contracts (`0` = no gate). |
 | `news_calendar.mode` | `"pause"` suppresses alerts near a high-impact USD event, `"flag"` still sends the alert but tags it `⚠️ NEWS: …`. |

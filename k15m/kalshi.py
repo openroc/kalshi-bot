@@ -46,6 +46,33 @@ class ReadOnlyViolation(RuntimeError):
     """Raised if something ever tries to hit a non read-only Kalshi endpoint."""
 
 
+def describe_transport_error(exc: BaseException) -> str:
+    """
+    Turn a transport error into something a human can act on.
+
+    "TimeoutError()" tells the user nothing.  The most common cause is a
+    network that cannot reach Kalshi at all (e.g. a mainland-China
+    connection), so say that - and say what to do about it.
+    """
+    raw = str(exc) or repr(exc)
+    text = raw.lower()
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or "timeout" in text:
+        return (
+            "connection timed out - this host cannot reach Kalshi "
+            "(blocked network? run the bot on a VPS outside mainland China "
+            "or set kalshi.proxy)"
+        )
+    if "cannot connect" in text or "refused" in text or "connectorerror" in text:
+        return (
+            "connection refused - this host cannot reach Kalshi "
+            "(blocked network? run the bot on a VPS outside mainland China "
+            "or set kalshi.proxy)"
+        )
+    if "name or service not known" in text or "getaddrinfo" in text:
+        return "DNS lookup failed for the Kalshi host (blocked DNS? try a VPS or set kalshi.proxy)"
+    return raw
+
+
 def _assert_read_only(path: str) -> None:
     lowered = path.lower()
     for fragment in FORBIDDEN_PATH_FRAGMENTS:
@@ -258,6 +285,11 @@ class KalshiClient:
         self.cfg = cfg or {}
         self.session = session
         self.base_url = str(self.cfg.get("base_url", "https://external-api.kalshi.com/trade-api/v2")).rstrip("/")
+        # Optional proxy for networks that cannot reach Kalshi directly
+        # (config `kalshi.proxy`, or the KALSHI_PROXY / HTTPS_PROXY env).
+        self.proxy = str(
+            self.cfg.get("proxy") or os.getenv("KALSHI_PROXY") or os.getenv("HTTPS_PROXY") or ""
+        ).strip() or None
         self.signer = load_signer_from_env()
         self.bearer = os.getenv("KALSHI_BEARER_TOKEN") or None
         self._req_id = 0
@@ -282,7 +314,8 @@ class KalshiClient:
         url = f"{self.base_url}{path}"
         try:
             async with self.session.get(
-                url, params=params, headers=self._headers(path), timeout=aiohttp.ClientTimeout(total=20)
+                url, params=params, headers=self._headers(path),
+                timeout=aiohttp.ClientTimeout(total=20), proxy=self.proxy,
             ) as resp:
                 if resp.status == 404:
                     return {}
@@ -294,7 +327,7 @@ class KalshiClient:
             raise
         except Exception as exc:  # noqa: BLE001
             # Some aiohttp errors carry an empty message - keep the type.
-            detail = str(exc) or repr(exc)
+            detail = describe_transport_error(exc)
             self.last_error = detail
             # A dead network is worth a warning - but only once a minute,
             # otherwise the log is flooded with the same line.
@@ -307,6 +340,31 @@ class KalshiClient:
             return {}
         self.last_error = None
         return payload if isinstance(payload, dict) else {}
+
+    # --------------------------------------------------------- preflight
+    async def preflight(self, timeout_s: float = 8.0) -> Optional[str]:
+        """
+        Check once that the Kalshi API is reachable.
+
+        Returns None when it is, otherwise a human readable reason
+        ("connection timed out - this host cannot reach Kalshi ...").
+        Only a read endpoint is touched.
+        """
+        _assert_read_only("/markets")
+        url = f"{self.base_url}/markets"
+        params = {"series_ticker": "KXGOLD15M", "status": "open", "limit": 1}
+        try:
+            async with self.session.get(
+                url, params=params, timeout=aiohttp.ClientTimeout(total=timeout_s), proxy=self.proxy
+            ) as resp:
+                await resp.text()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            reason = describe_transport_error(exc)
+            self.last_error = reason
+            return reason
+        return None
 
     async def get_markets(self, series_ticker: str, status: str = "open", limit: int = 100) -> List[Dict[str, Any]]:
         payload = await self._get("/markets", {"series_ticker": series_ticker, "status": status, "limit": limit})
@@ -529,7 +587,8 @@ class KalshiStream:
                 continue
             try:
                 async with websockets.connect(
-                    self.ws_url, additional_headers=headers, ping_interval=20, ping_timeout=20
+                    self.ws_url, additional_headers=headers, ping_interval=20, ping_timeout=20,
+                    proxy=self.client.proxy,
                 ) as ws:
                     self.connected = True
                     delay = 3.0
@@ -558,8 +617,8 @@ class KalshiStream:
                 raise
             except Exception as exc:  # noqa: BLE001
                 self.connected = False
-                self.last_error = str(exc)
-                log.warning("Kalshi websocket error (%s); retrying in %.0fs", exc, delay)
+                self.last_error = describe_transport_error(exc)
+                log.warning("Kalshi websocket error (%s); retrying in %.0fs", self.last_error, delay)
                 await asyncio.sleep(delay)
                 delay = min(delay * 1.8, 60.0)
 

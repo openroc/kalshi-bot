@@ -21,11 +21,12 @@ import aiohttp
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from k15m.kalshi import KalshiClient, KalshiSigner, parse_contract  # noqa: E402
+from k15m.kalshi import KalshiClient, KalshiSigner, describe_transport_error, parse_contract  # noqa: E402
 
 BASE = os.getenv("KALSHI_BASE_URL", "https://external-api.kalshi.com/trade-api/v2")
 WS = os.getenv("KALSHI_WS_URL", "wss://external-api-ws.kalshi.com/trade-api/ws/v2")
 SERIES = os.getenv("KALSHI_SERIES", "KXGOLD15M,KXSILVER15M")
+PROXY = (os.getenv("KALSHI_PROXY") or os.getenv("HTTPS_PROXY") or "").strip() or None
 
 
 async def main() -> int:
@@ -33,6 +34,7 @@ async def main() -> int:
     print(f"REST base : {BASE}")
     print(f"WS  url   : {WS}")
     print(f"API key   : {'yes' if os.getenv('KALSHI_API_KEY_ID') else 'no (keyless)'}")
+    print(f"Proxy     : {PROXY or 'none'}")
     print()
 
     timeout = aiohttp.ClientTimeout(total=20)
@@ -40,10 +42,15 @@ async def main() -> int:
         # 1) raw reachability ------------------------------------------------
         for url in (BASE, "https://external-api.kalshi.com", "https://api.elections.kalshi.com"):
             try:
-                async with session.get(url) as resp:
+                async with session.get(url, proxy=PROXY) as resp:
                     print(f"GET {url} -> HTTP {resp.status}")
             except Exception as exc:  # noqa: BLE001
-                print(f"GET {url} -> FAILED: {exc}")
+                print(f"GET {url} -> FAILED: {describe_transport_error(exc)}")
+        print()
+        print("If every host fails with a timeout/refused, this network cannot")
+        print("reach Kalshi (e.g. a mainland-China connection).  Either run the")
+        print("bot on a VPS outside the mainland or set KALSHI_PROXY to a local proxy.")
+        print()
 
         # 2) raw market payload ---------------------------------------------
         for series in [s.strip() for s in SERIES.split(",") if s.strip()]:
@@ -51,7 +58,7 @@ async def main() -> int:
             params = {"series_ticker": series, "status": "open", "limit": 3}
             print(f"\n-- GET {url} {params}")
             try:
-                async with session.get(url, params=params) as resp:
+                async with session.get(url, params=params, proxy=PROXY) as resp:
                     body = await resp.text()
                     print(f"HTTP {resp.status}")
                     try:
@@ -71,7 +78,7 @@ async def main() -> int:
                             f"open={contract.open_time} close={contract.close_time}"
                         )
             except Exception as exc:  # noqa: BLE001
-                print(f"FAILED: {exc}")
+                print(f"FAILED: {describe_transport_error(exc)}")
 
         # 3) websocket handshake --------------------------------------------
         headers = {}
@@ -91,7 +98,7 @@ async def main() -> int:
         try:
             import websockets
 
-            async with websockets.connect(WS, additional_headers=headers) as ws:
+            async with websockets.connect(WS, additional_headers=headers, proxy=PROXY) as ws:
                 print(f"connected to {WS}")
                 await ws.send(json.dumps({
                     "id": 1,
@@ -103,7 +110,7 @@ async def main() -> int:
                     raw = await asyncio.wait_for(ws.recv(), timeout=10)
                     print("<-", str(raw)[:300])
         except Exception as exc:  # noqa: BLE001
-            print(f"websocket FAILED: {exc}")
+            print(f"websocket FAILED: {describe_transport_error(exc)}")
             print("hint: the websocket needs an API key (KALSHI_API_KEY_ID + KALSHI_PRIVATE_KEY).")
     return 0
 

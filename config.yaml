@@ -24,6 +24,13 @@ kalshi:
   # If you set an API key, only READ endpoints are ever touched --
   # the client hard-blocks every order/trade/portfolio endpoint.
   require_auth: false
+  # Optional HTTP/SOCKS proxy for the Kalshi REST + websocket calls.
+  # Leave empty when the host can reach Kalshi directly.  On a
+  # mainland-China connection the Kalshi hosts are blocked, so either
+  # use a VPS outside the mainland or point this at a local proxy
+  # (e.g. "http://127.0.0.1:7890").  KALSHI_PROXY / HTTPS_PROXY in
+  # .env override this value.
+  proxy: ""
 
 pyth:
   hermes_rest: "https://hermes.pyth.network/v2"

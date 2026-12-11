@@ -113,7 +113,7 @@ def test_no_kalshi_health_message_without_a_live_client(tmp_path, config):
 class _BoomSession:
     """A session whose GET always fails (simulates a blocked network)."""
 
-    def get(self, url, params=None, headers=None, timeout=None):
+    def get(self, url, params=None, headers=None, timeout=None, proxy=None, **kwargs):
         class _Ctx:
             async def __aenter__(self):
                 raise OSError("connection timed out")

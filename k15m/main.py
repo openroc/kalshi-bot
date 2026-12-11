@@ -279,6 +279,23 @@ async def run_live(args: argparse.Namespace) -> int:
         client = KalshiClient(kalshi_cfg, session)
         book = MarketBook()
         stream = KalshiStream(client, book)
+
+        # Reachability preflight: say up front when this host cannot reach
+        # Kalshi, instead of leaving the user with silent alerts later.
+        # It runs in the background so the startup stays instant.
+        async def _kalshi_preflight() -> None:
+            reason = await client.preflight()
+            if reason:
+                log.warning(
+                    "Kalshi API unreachable from this host: %s. "
+                    "Alerts cannot fire until the market feed works - use a VPS outside "
+                    "mainland China or set kalshi.proxy (e.g. http://127.0.0.1:7890).",
+                    reason,
+                )
+            else:
+                log.info("Kalshi API reachable from this host")
+
+        asyncio.create_task(_kalshi_preflight())
         # The engine watches the market feed too (a dead Kalshi feed means
         # no contracts, so no alerts at all).
         engine.kalshi_attached = True
