@@ -19,6 +19,7 @@ import logging
 import os
 import sys
 import time
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -42,14 +43,45 @@ except Exception:  # noqa: BLE001
 
 
 # ------------------------------------------------------------------ helpers
-def _setup_logging(level: str) -> None:
+def _setup_logging(
+    level: str,
+    log_file: Optional[str] = None,
+    max_bytes: int = 5_000_000,
+    backups: int = 3,
+) -> None:
+    """
+    Console logging, plus a rotating log file when one is configured.
+
+    Without Telegram the alerts only exist in this log, so the file makes
+    them easy to tail (``Get-Content logs/bot.log -Wait``) and keeps the
+    history when the console is closed.
+    """
     logging.basicConfig(
         level=getattr(logging, level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
         datefmt="%H:%M:%S",
     )
+    # basicConfig does nothing when the root logger already has handlers
+    # (pytest, for instance), so set the level explicitly.
+    logging.getLogger().setLevel(getattr(logging, level.upper(), logging.INFO))
     logging.getLogger("websockets").setLevel(logging.WARNING)
     logging.getLogger("aiohttp").setLevel(logging.WARNING)
+
+    if not log_file:
+        return
+    try:
+        path = Path(log_file)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(
+            path, maxBytes=max(int(max_bytes), 0) or None, backupCount=max(int(backups), 0),
+            encoding="utf-8",
+        )
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s", datefmt="%H:%M:%S")
+        )
+        logging.getLogger().addHandler(handler)
+    except OSError as exc:  # noqa: BLE001
+        log.warning("could not open the log file %s: %s", log_file, exc)
 
 
 def _chat_ids(config: Optional[Config] = None) -> set:
@@ -481,6 +513,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dry-run", action="store_true", help="never send Telegram messages")
     parser.add_argument("--windows", type=int, default=3, help="number of windows in demo mode")
     parser.add_argument("--log-level", default="INFO")
+    parser.add_argument("--log-file", default=None,
+                        help="rotating log file (default: logging.log_file from config.yaml; "
+                             "empty string keeps the console only)")
     return parser
 
 
@@ -500,9 +535,30 @@ def _resolve_mode(args: argparse.Namespace) -> str:
     return mode
 
 
+def _log_file_settings(args: argparse.Namespace) -> tuple:
+    """
+    Where the rotating log file goes.
+
+    The CLI wins over config.yaml; an empty value means "console only".
+    """
+    log_file = args.log_file
+    max_bytes = 5 * 1_000_000
+    backups = 3
+    if log_file is None:
+        try:
+            config = Config.load(args.config, settings=None)
+        except Exception:  # noqa: BLE001 - logging must never stop the bot
+            config = None
+        if config is not None:
+            log_file = str(config.get("logging.log_file", "") or "") or None
+            max_bytes = int(config.get("logging.log_max_mb", 5) or 5) * 1_000_000
+            backups = int(config.get("logging.log_backups", 3) or 0)
+    return log_file, max_bytes, backups
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
-    _setup_logging(args.log_level)
+    _setup_logging(args.log_level, *_log_file_settings(args))
     args.mode = _resolve_mode(args)
 
     if args.mode == "demo":

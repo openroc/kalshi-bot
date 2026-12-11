@@ -272,6 +272,14 @@ comex:
 logging:
   # CSV journal of every alert
   alerts_csv: "logs/alerts.csv"
+  # The bot also writes a rotating log file next to the console output.
+  # Without Telegram the alerts live only here, so this file is what you
+  # tail:  Get-Content logs/bot.log -Wait
+  # Set it to "" to keep the console only.
+  log_file: "logs/bot.log"
+  # Rotate at 5 MB, keep 3 old files (bot.log.1 ... bot.log.3).
+  log_max_mb: 5
+  log_backups: 3
   # Raw feed recorder (JSONL) -- feed this file to --mode replay
   record_file: "logs/session.jsonl"
   # Also write raw feed to disk while live

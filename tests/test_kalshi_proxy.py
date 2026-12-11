@@ -46,7 +46,10 @@ def test_the_proxy_is_passed_to_every_request():
     assert session.calls[0]["proxy"] == "http://127.0.0.1:7890"
 
 
-def test_no_proxy_by_default():
+def test_no_proxy_by_default(monkeypatch):
+    # The machine's own .env may set a proxy - the test must not depend on it.
+    monkeypatch.delenv("KALSHI_PROXY", raising=False)
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
     session = _BoomSession(OSError("boom"))
     client = KalshiClient({}, session=session)  # type: ignore[arg-type]
 

@@ -227,7 +227,29 @@ KALSHI_PRIVATE_KEY=
 ```
 
 Useful flags: `--config`, `--settings`, `--logbook`, `--data-dir`,
-`--dry-run`, `--log-level`.
+`--dry-run`, `--log-level`, `--log-file`.
+
+### Watching the alerts without Telegram
+
+Until `TELEGRAM_BOT_TOKEN` is filled in, the alerts are printed to the
+console and written to two places:
+
+| Where | What |
+|---|---|
+| `logs/bot.log` | the whole rotating log (console output as well) |
+| `logs/alerts.csv` | one row per alert – ticker, direction, entry price, TP target, outcome, P/L |
+
+```powershell
+# follow the live log
+Get-Content logs\bot.log -Wait -Tail 20
+
+# just the alerts
+Get-Content logs\alerts.csv -Wait
+```
+
+The log file is configured in `config.yaml` → `logging.log_file` (set it to
+`""` for console only); it rotates at `logging.log_max_mb` and keeps
+`logging.log_backups` old files. `--log-file <path>` overrides it.
 
 ---
 
