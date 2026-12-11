@@ -63,8 +63,48 @@ PYTH_API_KEY=your_key_here
 ```
 
 The bot resolves the feed ids and the exponent automatically from the public
-symbols API (`Metal.Index.GOLD/USD` → Lazer id `3153`, exponent `-5`;
-`Metal.Index.SILVER/USD` → Lazer id `3154`, exponent `-5`).
+symbols API. With a **free** key it uses the spot feeds
+(`Metal.XAU/USD` → Lazer id `346`, exponent `-3`;
+`Metal.XAG/USD` → Lazer id `345`, exponent `-5`).
+
+#### Pyth feed entitlements (important)
+
+Not every Pyth feed is readable with every key. The metal **index** feeds are
+gated behind the `pyth-indices` entitlement group:
+
+| Feed | Lazer id | Free key |
+|---|---|---|
+| `Metal.Index.GOLD/USD` | 3153 | ❌ `Not entitled … requires access to ["pyth-indices"]` |
+| `Metal.Index.SILVER/USD` | 3154 | ❌ same |
+| `Metal.XAU/USD` (spot gold) | 346 | ✅ works |
+| `Metal.XAG/USD` (spot silver) | 345 | ✅ works |
+
+`config.yaml` therefore ships with the **spot** feeds. The bot names the
+reason in its health message when a feed is refused, e.g.
+
+```
+GOLD 15M feed problem: Not entitled: feed 3153 (… requires access to
+one of the following groups: ["pyth-indices"])
+```
+
+If your key does have the `pyth-indices` entitlement, switch the two blocks
+back to the index feeds:
+
+```yaml
+gold:
+  pyth:
+    price_feed_id: "fa0f57505be633c026896e15afef2c7ce2cf8ff9a45349d1da737f4f01266b01"
+    symbol: "Metal.Index.GOLD/USD"
+silver:
+  pyth:
+    price_feed_id: "6afca47e1c79ecd0d2844327efb463478417a9d498dfb0915ce5e88ae6d952d3"
+    symbol: "Metal.Index.SILVER/USD"
+```
+
+> **Trade-off:** Kalshi settles `KXGOLD15M`/`KXSILVER15M` against its own
+> reference price. The spot feeds track the market closely but are not
+> bit-identical to that reference, so a threshold that is calibrated on one
+> may be slightly off on the other.
 
 ### Getting a Kalshi API key (optional)
 
@@ -159,7 +199,7 @@ assets:
   gold:
     kalshi_series: "KXGOLD15M"
     pyth:
-      symbol: "Metal.Index.GOLD/USD"
+      symbol: "Metal.XAU/USD"       # index feed needs an extra entitlement
     setups:
       dip:     { enabled: true, max_entry_cents: 15, min_minutes_left: 4, ... }
       momentum:{ enabled: true, move_pct: 0.15, window_s: 45, ... }
@@ -343,6 +383,8 @@ milestone (this repository is yours; the licence is yours to choose).
 |---|---|
 | No alerts at all | `python -m k15m.main --mode probe` – are the feeds returning data? Check `PYTH_API_KEY`. |
 | "no price data received yet (no PYTH_API_KEY configured …)" | The feed has no credentials. A free key: <https://app.pyth.com>. |
+| "Not entitled: feed 3153 (… ["pyth-indices"])" | The key is valid but the metal *index* feed is gated. Use the spot feeds (`Metal.XAU/USD` / `Metal.XAG/USD`) as shipped, or get the `pyth-indices` entitlement. See "Pyth feed entitlements". |
+| "feed 346 (Metal.XAU/USD) is not entitled for this API key" | The configured feed is not covered by your key – switch `pyth.symbol` to a feed you can read (see the table above). |
 | "no contract data from Kalshi (TimeoutError())" | The Kalshi API is unreachable from this machine (or the series ticker is wrong). Run `python scripts/probe_kalshi.py`. |
 | "Kalshi websocket needs API key headers …" | Optional. Without a Kalshi key the bot polls the REST API every 3 s instead of the ~50 ms websocket. Only the speed changes. |
 | "no price update for Ns" | The Pyth feed is stale – check the key and the network. Alerts are suppressed while stale. || Kalshi websocket not connecting | Needs `KALSHI_API_KEY_ID` + `KALSHI_PRIVATE_KEY`; without them the bot falls back to REST polling (3 s). |
@@ -372,10 +414,11 @@ k15m/
   main.py           CLI (live / paper / replay / demo / probe)
 scripts/
   probe_kalshi.py   connectivity diagnostics for the server
+  probe_pyth.py     raw Pyth Lazer messages / entitlement check
 deploy/
   setup_ubuntu.sh   one-shot Ubuntu VPS setup
   k15m.service      systemd unit
-tests/              pytest suite (48 tests)
+tests/              pytest suite
 ```
 
 Run the tests with `./.venv/bin/python -m pytest -q`.

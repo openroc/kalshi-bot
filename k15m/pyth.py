@@ -282,7 +282,32 @@ class PythFeed:
             return
         kind = message.get("type")
         if kind == "error" or message.get("error"):
-            log.warning("[%s] Pyth stream error: %s", self.asset, message)
+            detail = str(message.get("error") or message)
+            self.last_error = detail
+            log.warning("[%s] Pyth stream error: %s", self.asset, detail)
+            return
+        if kind == "subscriptionError":
+            # The key is valid but the feed is gated (e.g. the metal *index*
+            # feeds need the "pyth-indices" entitlement).  Say so, instead
+            # of letting the feed look like a plain "no data" problem.
+            detail = str(message.get("error") or "subscription rejected")
+            self.last_error = detail
+            log.warning("[%s] Pyth subscription rejected: %s", self.asset, detail)
+            return
+        if kind == "subscribedWithInvalidFeedIdsIgnored":
+            # Some feeds were dropped.  If OURS was dropped, the health
+            # message must name the entitlement problem.
+            ignored = message.get("ignoredInvalidFeedIds") or {}
+            not_entitled = [str(i) for i in (ignored.get("notEntitled") or [])]
+            if self.meta is not None and self.meta.lazer_id is not None:
+                if str(self.meta.lazer_id) in not_entitled:
+                    self.last_error = (
+                        f"feed {self.meta.lazer_id} ({self.meta.symbol}) is not entitled for this "
+                        "API key - it needs a Pyth entitlement (see README)"
+                    )
+                    log.warning("[%s] %s", self.asset, self.last_error)
+                    return
+            log.info("[%s] subscribed (some feeds ignored: %s)", self.asset, ignored)
             return
         parsed = message.get("parsed")
         if not isinstance(parsed, dict):
@@ -459,6 +484,8 @@ class PythFeed:
     def _apply(self, price: float, ts: float) -> None:
         self.series.add(ts, price)
         self.last_message_ts = time.time()
+        # A fresh price clears any earlier transport/entitlement error.
+        self.last_error = None
         self._record_history(ts, price)
         if self.on_price:
             self.on_price(self.asset, ts, price)

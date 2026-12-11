@@ -84,12 +84,18 @@ assets:
     kalshi_series: "KXGOLD15M"
     pyth:
       # Either give the exact feed id ...
-      price_feed_id: "fa0f57505be633c026896e15afef2c7ce2cf8ff9a45349d1da737f4f01266b01"
+      price_feed_id: "765d2ba906dbc32ca17cc11f5310a89e9ee1f6420508c63861f2f8ba4ee34bb2"
       # ... or a query that is resolved once at startup via the Hermes API.
-      query: "Gold"
+      query: "XAU"
       # The symbol as listed in the Pyth symbols API (used to look up the
       # Lazer feed id and the exponent).
-      symbol: "Metal.Index.GOLD/USD"
+      #
+      # NOTE: the metal *index* feeds (Metal.Index.GOLD/USD, id 3153) are
+      # gated behind the "pyth-indices" entitlement and a plain/free API
+      # key is refused with "Not entitled".  Metal.XAU/USD is the spot
+      # feed and works with a normal key.  See README "Pyth feed
+      # entitlements" for how to switch back.
+      symbol: "Metal.XAU/USD"
 
     # ---- Setups: on/off + all thresholds for this asset -------------
     setups:
@@ -133,9 +139,10 @@ assets:
     label: "SILVER 15M"
     kalshi_series: "KXSILVER15M"
     pyth:
-      price_feed_id: "6afca47e1c79ecd0d2844327efb463478417a9d498dfb0915ce5e88ae6d952d3"
-      query: "Silver"
-      symbol: "Metal.Index.SILVER/USD"
+      price_feed_id: "f2fb02c32b055c805e7238d628e5e9dadef274376114eb1f012337cabe93871e"
+      query: "XAG"
+      # Spot silver feed -- see the note on the gold block above.
+      symbol: "Metal.XAG/USD"
 
     setups:
       dip:
