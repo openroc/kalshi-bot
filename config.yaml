@@ -131,6 +131,11 @@ assets:
         max_minutes_left: 12
         take_profit_cents: 12        # +[10-15] cents on the traded side
         min_ask_cents: 3             # do not alert into a 0-2c market
+        # Max entry for the scalp.  Leave it unset: it is derived as
+        # 99 - take_profit_cents, because a binary pays at most 100c and a
+        # take profit above that can never be filled.  Set it explicitly only
+        # if you want a different cap.
+        # max_entry_cents: 87
 
       # Setup C -- Overreaction Fade
       fade:
@@ -175,6 +180,7 @@ assets:
         max_minutes_left: 12
         take_profit_cents: 12
         min_ask_cents: 3
+        # max_entry_cents: 87   # derived as 99 - take_profit_cents (see gold)
 
       fade:
         enabled: true

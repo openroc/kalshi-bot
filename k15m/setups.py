@@ -17,6 +17,10 @@ from typing import Any, Deque, Dict, List, Optional
 
 from .indicators import PriceSeries
 
+# A Kalshi binary pays at most 100 cents, so no take profit can ever be
+# filled above that.  Alerts must never quote an unreachable target.
+MAX_PAYOUT_CENTS = 100
+
 
 @dataclass
 class OddsHistory:
@@ -229,6 +233,24 @@ def evaluate_momentum(ctx: SetupContext) -> Optional[Candidate]:
         return None
     if ask < min_ask:
         ctx.last_reason = f"{direction} ask {ask}c < {min_ask}c (too cheap to enter)"
+        return None
+
+    # The scalp only makes sense while the take profit is still reachable:
+    # a binary pays at most 100c, so entry + take_profit must stay below the
+    # payout cap.  Without this guard we would happily alert "buy at 98c,
+    # take profit at 110c" -- a target that can never be filled.
+    # The cap is derived from take_profit_cents unless the config overrides it.
+    configured_max_entry = s.get("max_entry_cents")
+    max_entry = (
+        int(configured_max_entry)
+        if configured_max_entry is not None
+        else MAX_PAYOUT_CENTS - 1 - tp_cents
+    )
+    if ask > max_entry:
+        ctx.last_reason = (
+            f"{direction} ask {ask}c too high for a {tp_cents}c scalp "
+            f"(need <= {max_entry}c)"
+        )
         return None
 
     return Candidate(

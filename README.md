@@ -282,6 +282,23 @@ The interval is `logging.watch_summary_s` (default 60 seconds, `0` turns the
 lines off). A summary is also printed once at startup, which is the quickest
 way to see whether the bot found its contract.
 
+### Reachable take profits only
+
+A Kalshi binary pays **at most 100¢**, so a take profit above that can never be
+filled. Setup B (momentum scalp) therefore only alerts while the scalp still
+pays: the entry price must stay at or below `99 - take_profit_cents` (87¢ with
+the default +12¢ target). A market that has already run to 98¢ is skipped
+with the reason
+
+```text
+momentum: YES ask 98c too high for a 12c scalp (need <= 87c)
+```
+
+Set `momentum.max_entry_cents` explicitly to override the derived cap. As a
+last line of defence the engine downgrades any alert whose take profit would
+sit above the payout cap to "hold to expiry" instead of sending a dead
+instruction.
+
 ---
 
 ## 5. Telegram commands (your chat id only)

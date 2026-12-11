@@ -38,7 +38,7 @@ from .indicators import PriceSeries, correlation, trend_from_bars
 from .kalshi import Contract
 from .logbook import Logbook
 from .settings_store import SETTING_ALIASES
-from .setups import EVALUATORS, Candidate, OddsHistory, SetupContext
+from .setups import EVALUATORS, MAX_PAYOUT_CENTS, Candidate, OddsHistory, SetupContext
 
 log = logging.getLogger("k15m.engine")
 
@@ -654,6 +654,19 @@ class Engine:
         news_reason: Optional[str],
     ) -> None:
         """Send the alert, journal it, and start watching it for TP/settlement."""
+        # Safety net for any setup that would quote an unreachable target:
+        # a binary pays at most 100c, so a take profit above that can never be
+        # filled.  Hold to expiry instead of sending a dead instruction.
+        if candidate.tp_target is not None and candidate.tp_target >= MAX_PAYOUT_CENTS:
+            log.warning(
+                "[%s] %s: take profit %dc is above the %dc payout cap - holding to expiry",
+                asset,
+                setup,
+                candidate.tp_target,
+                MAX_PAYOUT_CENTS,
+            )
+            candidate.take_profit_cents = 0
+
         text = self.format_alert(asset, candidate, contract)
         if news_reason:
             text += f"\n⚠️ NEWS: {news_reason}"
@@ -672,6 +685,7 @@ class Engine:
         self._asset_alert_times[asset] = times
 
         tp_target = candidate.tp_target
+        tp_cents = candidate.take_profit_cents
         alert = ActiveAlert(
             key=key,
             asset=asset,
@@ -680,7 +694,7 @@ class Engine:
             direction=candidate.direction,
             entry_ask=candidate.entry_ask,
             max_entry=candidate.max_entry,
-            tp_cents=candidate.take_profit_cents,
+            tp_cents=tp_cents,
             tp_target=tp_target,
             target_price=candidate.target_price,
             close_time=contract.close_time,
