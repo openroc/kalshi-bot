@@ -69,6 +69,10 @@ class SetupContext:
     odds: OddsHistory
     settings: Dict[str, Any]      # effective settings for this setup
     setup: str = ""
+    # Why the setup did not fire ("YES ask 43c > 15c").  Written by the
+    # evaluators, read by the engine - so the log can explain itself
+    # instead of the bot just staying silent.
+    last_reason: str = ""
 
     # ------------------------------------------------------------ helpers
     @property
@@ -138,22 +142,29 @@ def evaluate_dip(ctx: SetupContext) -> Optional[Candidate]:
     require_below = bool(s.get("require_price_below_target", True))
 
     if ctx.ask_yes is None or ctx.price is None or ctx.target is None:
+        ctx.last_reason = "no price/ask/target yet"
         return None
     if not ctx._minutes_in_range(min_left, max_left):
+        ctx.last_reason = f"{ctx.minutes_left:.1f} min left (need {min_left}-{max_left})"
         return None
     if ctx.ask_yes > max_entry:
+        ctx.last_reason = f"YES ask {ctx.ask_yes}c > {max_entry}c"
         return None
     if require_below and not (ctx.price < ctx.target):
+        ctx.last_reason = f"price {ctx.price:.2f} not below target {ctx.target:.2f}"
         return None
 
     bounce = ctx.bounce(bounce_window, min_from_low)
     if bounce is None:
+        ctx.last_reason = "not enough price history for the bounce window"
         return None
     # A bounce must be an actual upward move, not a continued slide.
     net = ctx.series.pct_change(bounce_window, ctx.now)
     if net is None or net <= 0:
+        ctx.last_reason = f"still sliding (net {net if net is None else round(net, 3)}% over {bounce_window:.0f}s)"
         return None
     if bounce < bounce_pct:
+        ctx.last_reason = f"bounce {bounce:.3f}% < {bounce_pct}%"
         return None
 
     return Candidate(
@@ -189,23 +200,35 @@ def evaluate_momentum(ctx: SetupContext) -> Optional[Candidate]:
     min_ask = int(s.get("min_ask_cents", 3))
 
     if ctx.price is None:
+        ctx.last_reason = "no underlying price yet"
         return None
     if not ctx._minutes_in_range(min_left, max_left):
+        ctx.last_reason = f"{ctx.minutes_left:.1f} min left (need {min_left}-{max_left})"
         return None
 
     move = ctx.series.pct_change(window_s, ctx.now)
-    if move is None or abs(move) < move_pct:
+    if move is None:
+        ctx.last_reason = f"not enough price history for the {window_s:.0f}s window"
+        return None
+    if abs(move) < move_pct:
+        ctx.last_reason = f"underlying moved {move:+.3f}% (< {move_pct}%)"
         return None
 
     odds_move = ctx.odds.move_cents(ctx.now - window_s, ctx.now)
     if odds_move is None:
+        ctx.last_reason = "not enough odds history yet"
         return None  # not enough odds history yet -> no alert
     if odds_move >= max_odds_move:
+        ctx.last_reason = f"odds already moved {odds_move}c (>= {max_odds_move}c)"
         return None
 
     direction = "YES" if move > 0 else "NO"
     ask = ctx.ask_yes if direction == "YES" else ctx.ask_no
-    if ask is None or ask < min_ask:
+    if ask is None:
+        ctx.last_reason = f"no {direction} ask yet"
+        return None
+    if ask < min_ask:
+        ctx.last_reason = f"{direction} ask {ask}c < {min_ask}c (too cheap to enter)"
         return None
 
     return Candidate(
@@ -240,12 +263,15 @@ def evaluate_fade(ctx: SetupContext) -> Optional[Candidate]:
     min_ask = int(s.get("min_ask_cents", 3))
 
     if ctx.ask_yes is None or ctx.price is None or ctx.target is None:
+        ctx.last_reason = "no price/ask/target yet"
         return None
     if ctx.minutes_left is None or ctx.minutes_left < min_left:
+        ctx.last_reason = f"{ctx.minutes_left if ctx.minutes_left is not None else 0:.1f} min left (need {min_left}+)"
         return None
 
     distance_pct = (ctx.price - ctx.target) / ctx.target * 100.0
     if abs(distance_pct) < spike_pct:
+        ctx.last_reason = f"price {distance_pct:+.3f}% vs target (< {spike_pct}%)"
         return None
 
     if ctx.ask_yes >= extreme_cents:
@@ -257,9 +283,17 @@ def evaluate_fade(ctx: SetupContext) -> Optional[Candidate]:
         ask = ctx.ask_yes
         reason = f"YES {ctx.ask_yes}c <= {cheap_cents}c (overreaction)"
     else:
+        ctx.last_reason = f"YES {ctx.ask_yes}c is not extreme (need >= {extreme_cents}c or <= {cheap_cents}c)"
         return None
 
-    if ask is None or ask < min_ask or ask > cheap_cents:
+    if ask is None:
+        ctx.last_reason = f"no {direction} ask yet"
+        return None
+    if ask < min_ask:
+        ctx.last_reason = f"{direction} ask {ask}c < {min_ask}c"
+        return None
+    if ask > cheap_cents:
+        ctx.last_reason = f"{direction} ask {ask}c > {cheap_cents}c"
         return None
 
     return Candidate(

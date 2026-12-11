@@ -280,6 +280,9 @@ logging:
   # Rotate at 5 MB, keep 3 old files (bot.log.1 ... bot.log.3).
   log_max_mb: 5
   log_backups: 3
+  # How often (seconds) the bot logs one "what am I watching and why did I
+  # not alert" line per asset.  0 turns those lines off.
+  watch_summary_s: 60
   # Raw feed recorder (JSONL) -- feed this file to --mode replay
   record_file: "logs/session.jsonl"
   # Also write raw feed to disk while live

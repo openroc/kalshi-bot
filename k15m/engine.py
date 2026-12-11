@@ -54,6 +54,11 @@ _PARAM_TO_ALIAS: Dict[Tuple[str, str], str] = {
 }
 
 
+def _cents(value: Optional[int]) -> str:
+    """'43c' for a price in cents, '-' when there is no quote."""
+    return "-" if value is None else f"{int(value)}c"
+
+
 def _hhmm(text: str) -> int:
     """'23:59' -> 1439 minutes after midnight."""
     try:
@@ -146,6 +151,13 @@ class Engine:
         self._contract_missing_since: Dict[str, float] = {}
         # Open alerts, keyed like _fired_at.
         self._active: Dict[str, ActiveAlert] = {}
+        # Why the bot is silent.  Per asset a note ("no contract yet") and
+        # per setup the reason the setup did not fire.  The log prints a
+        # summary of these, so "nothing happened" can be told apart from
+        # "it cannot happen right now".
+        self._watch_notes: Dict[str, str] = {}         # asset -> note
+        self._watch_reasons: Dict[str, Dict[str, str]] = {}  # asset -> setup -> reason
+        self._watch_logged_at: float = 0.0
 
     # =================================================================
     # helpers
@@ -466,7 +478,17 @@ class Engine:
         for asset in self.assets:
             contract = self.contracts.get(asset)
             series = self.series.get(asset)
+            # Fresh reason map for this tick - it is replaced, not merged, so
+            # a stale reason from a previous window never shows up.
+            reasons: Dict[str, str] = {}
+            self._watch_reasons[asset] = reasons
+            self._watch_notes.pop(asset, None)
             if contract is None or series is None:
+                self._watch_notes[asset] = (
+                    "no contract discovered yet"
+                    if contract is None
+                    else "no price feed yet"
+                )
                 continue
 
             # ---- never evaluate on a stale price ----------------------
@@ -474,6 +496,9 @@ class Engine:
             # feed is dead, so the decision logic has to honour that too.
             age = series.stale_seconds(now)
             if age is None or age > stale_after:
+                self._watch_notes[asset] = (
+                    "no price yet" if age is None else f"price feed stale ({age:.0f}s old)"
+                )
                 continue
 
             price = series.last_price()
@@ -482,10 +507,14 @@ class Engine:
             self.odds[asset].add(now, contract.yes_ask)
 
             if not self.in_trading_hours(asset, now):
+                self._watch_notes[asset] = "outside trading hours"
                 continue
 
             # ---- liquidity gate --------------------------------------
             if min_volume and (contract.volume or 0) < min_volume:
+                self._watch_notes[asset] = (
+                    f"volume {int(contract.volume or 0)} below the minimum {min_volume}"
+                )
                 continue
 
             for setup in ("dip", "momentum", "fade"):
@@ -510,6 +539,8 @@ class Engine:
                 )
                 candidate = evaluator(ctx)
                 if candidate is None:
+                    # The evaluator wrote the reason it did not fire.
+                    reasons[setup] = ctx.last_reason or "conditions not met"
                     continue
 
                 # ---- filters: all enabled filters must agree -------------
@@ -525,26 +556,92 @@ class Engine:
                     other_return_pct=other_move,
                 )
                 results = evaluate_all(self.config, inputs, self.series, [a for a in self.assets if a != asset])
-                if any(not r.passed for r in results):
+                blocked = [r.name for r in results if not r.passed]
+                if blocked:
+                    reasons[setup] = f"blocked by filter: {', '.join(blocked)}"
                     continue
 
                 # ---- add-on 2: COMEX agreement ---------------------------
                 comex_ok, _move = self._comex_ok(asset)
                 if not comex_ok:
+                    reasons[setup] = "COMEX futures disagree"
                     continue
 
                 # ---- cooldown --------------------------------------------
                 if not self._cooldown_ok(asset, setup, contract.ticker, now):
+                    reasons[setup] = "cooldown (already alerted on this contract)"
                     continue
 
                 if paused:
+                    reasons[setup] = "alerts are paused"
                     continue
                 if news_suppress:
+                    reasons[setup] = f"news pause: {news_reason or 'high-impact event nearby'}"
                     continue
 
                 await self._fire(asset, setup, candidate, contract, now, results, news_reason)
+                reasons[setup] = "FIRED"
                 fired.append(candidate)
+
+        self._log_watch_summary(now)
         return fired
+
+    # =================================================================
+    # "why is it quiet?" reporting
+    # =================================================================
+    def _log_watch_summary(self, now: float) -> None:
+        """
+        Log one line per asset with what the bot watches and why it did not
+        alert.
+
+        Without Telegram this log is the only output, so it has to explain
+        the silence: which contract, which prices, and what each setup is
+        waiting for.  The interval comes from ``logging.watch_summary_s``
+        (0 disables it).
+        """
+        interval = float(self.config.get("logging.watch_summary_s", 60) or 0)
+        if interval <= 0:
+            return
+        if now - self._watch_logged_at < interval:
+            return
+        self._watch_logged_at = now
+        for asset in self.assets:
+            line = self._watch_line(asset, now)
+            if line:
+                log.info(line)
+
+    def _watch_line(self, asset: str, now: float) -> str:
+        """One human readable line: what we watch and why nothing fired."""
+        contract = self.contracts.get(asset)
+        note = self._watch_notes.get(asset)
+        reasons = self._watch_reasons.get(asset) or {}
+        if contract is None:
+            return f"[{asset}] {note or 'no contract discovered yet'}"
+
+        series = self.series.get(asset)
+        price = series.last_price() if series is not None else None
+        target = contract.target_price
+
+        parts = [f"[{asset}] watching {contract.ticker}"]
+        if price is not None:
+            price_text = f"price {price:.3f}"
+            if target is not None:
+                price_text += f" (target {target:.3f})"
+            parts.append(price_text)
+        parts.append(f"YES {_cents(contract.yes_ask)} / NO {_cents(contract.ask_for('NO'))}")
+        minutes = contract.minutes_left(now)
+        if minutes is not None:
+            parts.append(f"{minutes:.1f} min left")
+        if note:
+            parts.append(note)
+
+        if reasons:
+            body = " | ".join(f"{setup}: {reason}" for setup, reason in reasons.items())
+            if any(reason == "FIRED" for reason in reasons.values()):
+                parts.append(body)
+            else:
+                parts.append(f"no alert: {body}")
+        return " | ".join(parts)
 
     async def _fire(
         self,

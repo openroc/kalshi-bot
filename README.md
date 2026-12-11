@@ -251,6 +251,37 @@ The log file is configured in `config.yaml` → `logging.log_file` (set it to
 `""` for console only); it rotates at `logging.log_max_mb` and keeps
 `logging.log_backups` old files. `--log-file <path>` overrides it.
 
+### "Why did it not alert?"
+
+A quiet bot is ambiguous: maybe the setup simply did not trigger, maybe the
+feed is dead, maybe the contract was never found. Every minute the bot logs
+one line per asset that answers exactly that:
+
+```text
+[gold] watching KXGOLD15M-26DEC110515-15 | price 3725.564 (target 3730.060) | YES 15c / NO 92c | 6.0 min left | no alert: dip: YES ask 43c > 15c | momentum: underlying moved +0.051% (< 0.15%) | fade: price -0.018% vs target (< 0.03%)
+```
+
+Reading it from the left: the contract being watched, the underlying price
+versus the contract's target, both order book asks, the time left in the
+window, and then – per setup – the exact condition that was not met. The
+reasons are written by the setup evaluators themselves, so they can never
+drift away from the thresholds that actually run.
+
+The same line also covers the "nothing to do at all" cases:
+
+| Line | Meaning |
+|---|---|
+| `[gold] no contract discovered yet` | Kalshi has not returned a contract for this series yet (proxy problem, wrong series ticker, or the discovery loop is still starting) |
+| `[gold] price feed stale (120s old)` | the Pyth feed stopped; alerts are paused on purpose |
+| `[gold] outside trading hours` | the session window is closed |
+| `[gold] volume 0 below the minimum 100` | the liquidity gate blocked the contract |
+| `... no alert: dip: ...` | the setup ran but one of its thresholds was not met |
+| `... dip: FIRED` | that setup fired on this tick |
+
+The interval is `logging.watch_summary_s` (default 60 seconds, `0` turns the
+lines off). A summary is also printed once at startup, which is the quickest
+way to see whether the bot found its contract.
+
 ---
 
 ## 5. Telegram commands (your chat id only)
