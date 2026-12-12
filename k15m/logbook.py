@@ -108,7 +108,25 @@ class Logbook:
             tmp = self.path.with_suffix(".csv.tmp")
             with tmp.open("w", newline="", encoding="utf-8") as fh:
                 csv.writer(fh).writerows(rows)
-            os.replace(tmp, self.path)
+            self._atomic_replace(tmp, self.path)
+
+    @staticmethod
+    def _atomic_replace(tmp: Path, target: Path, attempts: int = 5) -> None:
+        """
+        Replace the journal with the rewritten copy.
+
+        On Windows a reader that has the file open (the P/L report running next
+        to the bot) can make the replace fail with a sharing violation, so
+        retry a few times before giving up.
+        """
+        for attempt in range(attempts):
+            try:
+                os.replace(tmp, target)
+                return
+            except PermissionError:
+                if attempt == attempts - 1:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
 
     def _last_row_number(self) -> int:
         try:

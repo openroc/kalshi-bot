@@ -802,22 +802,28 @@ class Engine:
                     alert.pnl_cents = float(alert.tp_cents)
                     await self._send(self.format_tp_hit(alert, ask))
                     if self.logbook:
-                        self.logbook.update_alert(
-                            {
-                                "ticker": alert.ticker,
-                                "alert_ts": alert.alerted_ts,
-                                "setup": alert.setup,
-                            },
-                            {
-                                "odds_at_tp": ask,
-                                "outcome": "tp",
-                                "pnl_cents": alert.tp_cents,
-                            },
-                        )
+                        try:
+                            self.logbook.update_alert(
+                                {
+                                    "ticker": alert.ticker,
+                                    "alert_ts": alert.alerted_ts,
+                                    "setup": alert.setup,
+                                },
+                                {
+                                    "odds_at_tp": ask,
+                                    "outcome": "tp",
+                                    "pnl_cents": alert.tp_cents,
+                                },
+                            )
+                        except OSError as exc:
+                            # The journal could not be written right now (a
+                            # reader had it open).  The settlement below writes
+                            # the outcome anyway, so only the TP odds are lost.
+                            log.warning("could not journal the take profit of %s: %s",
+                                        alert.ticker, exc)
 
             # ---- settlement -------------------------------------------
             if now >= alert.close_time and not alert.settled:
-                alert.settled = True
                 series = self.series.get(alert.asset)
                 settlement_price = None
                 if series:
@@ -846,19 +852,28 @@ class Engine:
                 alert.outcome = final
                 alert.pnl_cents = pnl
                 if self.logbook:
-                    self.logbook.update_alert(
-                        {
-                            "ticker": alert.ticker,
-                            "alert_ts": alert.alerted_ts,
-                            "setup": alert.setup,
-                        },
-                        {
-                            "odds_at_expiry": contract.yes_ask,
-                            "settlement_price": settlement_price,
-                            "outcome": final,
-                            "pnl_cents": pnl,
-                        },
-                    )
+                    try:
+                        self.logbook.update_alert(
+                            {
+                                "ticker": alert.ticker,
+                                "alert_ts": alert.alerted_ts,
+                                "setup": alert.setup,
+                            },
+                            {
+                                "odds_at_expiry": contract.yes_ask,
+                                "settlement_price": settlement_price,
+                                "outcome": final,
+                                "pnl_cents": pnl,
+                            },
+                        )
+                    except OSError as exc:
+                        # The journal is busy (a reader has it open).  Keep the
+                        # alert unsettled so the next tick writes it again -
+                        # otherwise the outcome would stay "open" forever.
+                        log.warning("could not journal the settlement of %s: %s",
+                                    alert.ticker, exc)
+                        continue
+                alert.settled = True
                 self._active.pop(key, None)
 
     # =================================================================

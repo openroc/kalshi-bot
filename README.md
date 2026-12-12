@@ -323,6 +323,7 @@ instruction.
 | `/set <asset> <setting> <value>` | e.g. `/set gold max_entry 12` |
 | `/pause` / `/resume` | stop / start all alerts |
 | `/alerts` | the last alerts from the CSV journal |
+| `/pnl` | the P/L report over the CSV journal (paper P/L, see 7.1) |
 | `/help` | command list |
 
 Aliases: setups `a/dip`, `b/momentum`, `c/fade`; filters `trend/htf`,
@@ -443,6 +444,54 @@ settlement_price, outcome, pnl_cents, notes`
 
 `outcome` is `tp` (take-profit hit), `win`, `loss` or `unknown`;
 `pnl_cents` is the paper profit in cents per contract.
+
+### 7.1 Showing the P/L detail (read-only, works next to a running bot)
+
+The journal already holds the whole life cycle of every alert, so the report
+only has to *read* it. The report process never talks to Kalshi, never sends
+Telegram and never touches a trading endpoint - so you can run it while the
+bot keeps running, **without restarting the bot**:
+
+```powershell
+# full report: one line per alert + summary + breakdown
+.\.venv\Scripts\python.exe -m k15m.main --mode report
+
+# only the last 20 alerts in the detail table
+.\.venv\Scripts\python.exe -m k15m.main --mode report --limit 20
+
+# machine readable
+.\.venv\Scripts\python.exe -m k15m.main --mode report --json
+```
+
+The path defaults to `logging.alerts_csv` in `config.yaml`; `--logbook` points
+it at another file. A standalone script does the same thing and takes the CSV
+as its first argument - handy when you copy the journal off the other machine:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\report_pnl.py logs\alerts.csv
+```
+
+After a restart the running bot also answers `/pnl` on Telegram with a short
+version of the same report.
+
+What the numbers mean:
+
+* `pnl_cents` is the paper profit of **one contract**, in cents, without fees
+  and without slippage.
+* `tp` means the take-profit level was reached; the profit is `tp_cents`
+  (`tp_target_cents - entry_ask_cents`), assuming the position could be closed
+  at the target price.
+* `win` means the contract settled in our favour at expiry - a binary pays
+  100c, so the profit is `100 - entry_ask_cents`.
+* `loss` means it settled against us - the loss is `-entry_ask_cents`.
+* `unknown` books nothing, and an empty outcome means the alert is still open.
+* The hit rate counts `tp + win` over the closed trades; open trades are not
+  counted as wins or losses.
+
+Caveat that the report prints as well: `win`/`loss` is the bot's *own* reading
+of the underlying price at the close, not Kalshi's official settlement. On the
+crypto series Kalshi settles against the CF Benchmarks 60 second average while
+the bot watches the Pyth spot, so thin rows can disagree with the real result.
 
 ---
 

@@ -6,6 +6,7 @@ Command line entry point.
     python -m k15m.main --mode replay --replay logs/session.jsonl
     python -m k15m.main --mode demo          # write a synthetic session file
     python -m k15m.main --mode probe         # diagnose the feeds
+    python -m k15m.main --mode report        # P/L report from the CSV journal
 
 The bot only reads market data and sends Telegram messages.  There is no
 trading code path anywhere in this project.
@@ -160,7 +161,8 @@ def build_command_handler(engine: Engine, config: Config, settings: SettingsStor
                 "/set &lt;asset&gt; &lt;setting&gt; &lt;value&gt;\n"
                 "/pause - stop all alerts\n"
                 "/resume - start alerts again\n"
-                "/alerts - last alerts from the journal\n\n"
+                "/alerts - last alerts from the journal\n"
+                "/pnl - P/L report from the journal\n\n"
                 f"Assets: {', '.join(engine.assets)}\n"
                 f"Setups: {', '.join(SETUP_ALIASES.values())}\n"
                 f"Filters: {', '.join(FILTER_ALIASES.values())}\n"
@@ -191,6 +193,13 @@ def build_command_handler(engine: Engine, config: Config, settings: SettingsStor
                     f"-> {row.get('outcome', '') or 'open'}"
                 )
             await reply("<b>Recent alerts</b>\n" + "\n".join(lines))
+            return
+
+        if command == "/pnl":
+            from .report import build_telegram_report
+
+            text = build_telegram_report(logbook.recent(200))
+            await reply(text)
             return
 
         if command == "/toggle":
@@ -495,14 +504,45 @@ async def _probe(args: argparse.Namespace) -> int:
     return 0
 
 
+# ------------------------------------------------------------------ report
+def run_report(args: argparse.Namespace) -> int:
+    """
+    Print the P/L report from the CSV journal.
+
+    Read only: no feed, no Telegram, no trading.  It is a separate process,
+    so it can be run while the bot is running - the bot keeps writing the
+    journal and the report reads whatever is in there at that moment.
+    """
+    from .report import build_json, build_report, read_rows
+
+    path = args.logbook
+    if not path:
+        try:
+            config = Config.load(args.config, settings=None)
+        except FileNotFoundError:
+            config = None
+        if config is not None:
+            path = str(config.get("logging.alerts_csv", "logs/alerts.csv"))
+        else:
+            path = "logs/alerts.csv"
+
+    rows = read_rows(path)
+    if args.json:
+        print(build_json(rows, limit=args.limit))
+    else:
+        print(build_report(rows, limit=args.limit, with_caveats=not args.no_caveats))
+    return 0
+
+
 # ------------------------------------------------------------------- main
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Kalshi 15-minute metals alert bot (alerts only).")
     parser.add_argument("--mode", default=None,
-                        choices=["live", "paper", "replay", "demo", "probe"],
+                        choices=["live", "paper", "replay", "demo", "probe", "report"],
                         help="live = real feeds, paper = real feeds but no Telegram, "
                              "replay = recorded file, demo = write a synthetic session, "
-                             "probe = print feed diagnostics "
+                             "probe = print feed diagnostics, "
+                             "report = P/L report from the CSV journal "
                              "(default: the 'mode' value from config.yaml)")
     parser.add_argument("--config", default="config.yaml", help="path to config.yaml")
     parser.add_argument("--settings", default="data/settings.json", help="path to the runtime settings file")
@@ -513,6 +553,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data-dir", default="data", help="folder for price history and settings")
     parser.add_argument("--dry-run", action="store_true", help="never send Telegram messages")
     parser.add_argument("--windows", type=int, default=3, help="number of windows in demo mode")
+    parser.add_argument("--limit", type=int, default=None,
+                        help="report mode: only show the last N alerts in the detail table")
+    parser.add_argument("--json", action="store_true", help="report mode: print JSON instead of text")
+    parser.add_argument("--no-caveats", action="store_true", help="report mode: omit the caveat block")
     parser.add_argument("--log-level", default="INFO")
     parser.add_argument("--log-file", default=None,
                         help="rotating log file (default: logging.log_file from config.yaml; "
@@ -530,7 +574,7 @@ def _resolve_mode(args: argparse.Namespace) -> str:
         log.warning("config file %s not found - falling back to live mode", args.config)
         return "live"
     mode = str(config.get("mode", "live") or "live").strip().lower()
-    if mode not in ("live", "paper", "replay", "demo", "probe"):
+    if mode not in ("live", "paper", "replay", "demo", "probe", "report"):
         log.warning("unknown mode %r in %s - using live", mode, args.config)
         return "live"
     return mode
@@ -566,6 +610,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return run_demo(args)
     if args.mode == "probe":
         return asyncio.run(_probe(args))
+    if args.mode == "report":
+        return run_report(args)
     if args.mode == "replay":
         if not args.replay:
             print("--replay FILE is required in replay mode", file=sys.stderr)
