@@ -402,6 +402,7 @@ class Engine:
             # ---- the price feed -------------------------------------
             feed = self.feeds.get(asset)
             problem: Optional[str] = None
+            kind: Optional[str] = None
             if feed is not None:
                 age = feed.stale_seconds(now)
                 reason = getattr(feed, "last_error", None)
@@ -415,15 +416,19 @@ class Engine:
                         problem = None
                     elif uptime >= startup_grace:
                         problem = f"no price data received yet (started {int(uptime)}s ago)"
+                        kind = "no-data"
                     else:
                         problem = "no price data received yet"
+                        kind = "no-data"
                 elif age > stale_after:
                     problem = f"no price update for {int(age)}s"
+                    kind = "stale"
                 elif not getattr(feed, "connected", True) and reason:
                     problem = f"feed disconnected: {reason}"
+                    kind = "disconnected"
                 if problem and reason and "disconnected" not in problem:
                     problem = f"{problem} ({reason})"
-            await self._health_send(f"pyth:{asset}", asset, problem, now)
+            await self._health_send(f"pyth:{asset}", asset, problem, now, kind)
 
             # ---- the market feed ------------------------------------
             if not self.kalshi_attached:
@@ -433,7 +438,8 @@ class Engine:
                 if (now - since) >= 60:
                     reason = self.kalshi_error or "no market data returned"
                     await self._health_send(
-                        f"kalshi:{asset}", asset, f"no contract data from Kalshi ({reason})", now
+                        f"kalshi:{asset}", asset, f"no contract data from Kalshi ({reason})", now,
+                        kind="no-contract",
                     )
                 else:
                     self._health_state.pop(f"kalshi:{asset}", None)
@@ -441,16 +447,32 @@ class Engine:
                 self._contract_missing_since.pop(asset, None)
                 self._health_state.pop(f"kalshi:{asset}", None)
 
-    async def _health_send(self, key: str, asset: str, problem: Optional[str], now: float) -> None:
-        """Send (and rate limit) one health message for a feed."""
+    async def _health_send(
+        self,
+        key: str,
+        asset: str,
+        problem: Optional[str],
+        now: float,
+        kind: Optional[str] = None,
+    ) -> None:
+        """
+        Send (and rate limit) one health message for a feed.
+
+        ``kind`` is the stable identity of the problem ("stale", "no-data",
+        "disconnected", ...).  The message text itself may contain a number
+        that changes every second ("no price update for 13465s"), so the
+        de-duplication must NOT compare the text - otherwise the bot would
+        send the same health alert on every single tick.
+        """
         if problem is None:
             self._health_state.pop(key, None)
             return
+        problem_kind = kind or problem
         previous = self._health_state.get(key)
         last_sent = self._health_last.get(key, 0.0)
-        if previous == problem and (now - last_sent) < 600:
+        if previous == problem_kind and (now - last_sent) < 600:
             return
-        self._health_state[key] = problem
+        self._health_state[key] = problem_kind
         self._health_last[key] = now
         await self._send(
             f"⚠️ <b>Health alert</b> - {self.asset_label(asset)} feed problem: {problem}. "

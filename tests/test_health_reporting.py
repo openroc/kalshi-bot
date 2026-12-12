@@ -109,6 +109,36 @@ def test_no_kalshi_health_message_without_a_live_client(tmp_path, config):
     assert not any("Kalshi" in m for m in tg.messages)
 
 
+def test_stale_feed_does_not_health_alert_every_tick(tmp_path, config):
+    """
+    The stale message contains the age, which grows every second.  If the
+    de-duplication compared the text, the bot would send one health alert
+    per second for the whole outage.
+    """
+    engine, tg = _engine(tmp_path, config)
+    engine.feeds = {"gold": FakeFeed(age=13_465)}
+
+    for offset in range(5):
+        engine.feeds["gold"].age = 13_465 + offset
+        asyncio.run(engine.check_health(2_000.0 + offset))
+
+    stale = [m for m in tg.messages if "no price update" in m]
+    assert len(stale) == 1, f"expected one health message, got {len(stale)}"
+
+
+def test_health_alert_is_repeated_after_the_repeat_window(tmp_path, config):
+    """A long outage must be re-announced, but only every 10 minutes."""
+    engine, tg = _engine(tmp_path, config)
+    engine.feeds = {"gold": FakeFeed(age=13_465)}
+
+    asyncio.run(engine.check_health(2_000.0))
+    asyncio.run(engine.check_health(2_000.0 + 599))
+    assert len([m for m in tg.messages if "no price update" in m]) == 1
+
+    asyncio.run(engine.check_health(2_000.0 + 601))
+    assert len([m for m in tg.messages if "no price update" in m]) == 2
+
+
 # ------------------------------------------------------------------ kalshi
 class _BoomSession:
     """A session whose GET always fails (simulates a blocked network)."""
