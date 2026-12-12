@@ -36,7 +36,14 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set
 
-import aiohttp
+# MUST come before "import aiohttp": aiohttp freezes its SSL context at
+# import time, and that context only picks up SSL_CERT_FILE if the variable
+# is already exported.  See k15m/bootstrap.py for the details.
+from .bootstrap import ensure_ssl_env  # noqa: E402
+
+ensure_ssl_env()
+
+import aiohttp  # noqa: E402
 
 log = logging.getLogger("k15m.kalshi")
 
@@ -86,6 +93,15 @@ def describe_transport_error(exc: BaseException) -> str:
             "connection timed out - this host cannot reach Kalshi "
             "(blocked network? run the bot on a VPS outside mainland China "
             "or set kalshi.proxy)"
+        )
+    # Check the TLS failure first: aiohttp wraps it in a ClientConnector
+    # error, so the generic "cannot connect" wording below would blame the
+    # network for a broken CA bundle.
+    if "certificate" in text or "sslcertverification" in text:
+        return (
+            "TLS certificate verification failed - the CA bundle could not be "
+            "verified (set SSL_CERT_FILE to a valid CA bundle, e.g. "
+            "/etc/ssl/cert.pem on macOS)"
         )
     if "cannot connect" in text or "refused" in text or "connectorerror" in text:
         return (

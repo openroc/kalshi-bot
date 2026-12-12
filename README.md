@@ -589,6 +589,23 @@ sampling uncertainty of the 8-second poll - the real result sits between them.
 The last candle of a settled market reports a 100¢ ask; that is a settlement
 sentinel and not a tradable quote, so it is dropped.
 
+Relative paths (`.env`, `config.yaml`, `logs/alerts.csv`) are resolved against
+the checkout, so the tool also works when it is started from another directory.
+
+**TLS on hosts without a default CA bundle.** `aiohttp` builds its SSL context
+at *import* time, so `SSL_CERT_FILE` has to be exported before it is imported -
+`load_dotenv()` inside the program is too late. `k15m/bootstrap.py` therefore
+exports `SSL_CERT_FILE` from the `.env` file before `aiohttp` is imported (and
+rebuilds the cached context if aiohttp was already loaded). On macOS with
+Homebrew Python put this in your `.env`:
+
+```
+SSL_CERT_FILE=/etc/ssl/cert.pem
+```
+
+Without it every HTTPS call fails with a certificate error - the client now
+reports that as a TLS problem instead of blaming the network.
+
 ---
 
 ## 8. Run it 24/7 on a VPS
@@ -749,6 +766,7 @@ k15m/
   report.py         read-only P/L report over the journal
   reconcile.py      read-only comparison against Kalshi's official results
   tune_dip_tp.py    read-only counterfactual for the dip take profit
+  bootstrap.py      environment bootstrap (SSL_CERT_FILE before aiohttp)
   main.py           CLI (live / paper / replay / demo / probe)
 scripts/
   probe_kalshi.py   connectivity diagnostics for the server

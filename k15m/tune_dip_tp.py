@@ -42,7 +42,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from dotenv import load_dotenv  # noqa: E402
 
+# Importing the Kalshi client also runs the SSL bootstrap (k15m/bootstrap.py):
+# aiohttp freezes its CA bundle at import time, so SSL_CERT_FILE has to be
+# exported before this import happens.
 from .kalshi import KalshiClient  # noqa: E402
+
+#: Root of the checkout - the default place for .env, config.yaml and logs.
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 CAVEATS = [
     "Read-only replay of the recorded dip alerts; the journal is not modified.",
@@ -166,9 +172,28 @@ def simulate(
 
 
 # ---------------------------------------------------------------------- main
+def _resolve_input(value: str, default: str) -> Path:
+    """
+    Resolve an input path.
+
+    Relative paths are looked up in the current directory first and in the
+    checkout root second, so the tool also works when it is started from
+    somewhere else (``/Users/roc/code/kalshi-alerts/scripts/tune_dip_tp.py``
+    without a ``cd``).
+    """
+    raw = str(value or default)
+    path = Path(raw)
+    if path.is_absolute() or path.exists():
+        return path
+    alt = REPO_ROOT / path
+    return alt if alt.exists() else path
+
+
 async def run(args: argparse.Namespace) -> int:
-    load_dotenv(Path(args.env or ".env"))
-    rows = read_rows(args.logbook)
+    env_path = _resolve_input(args.env, ".env")
+    load_dotenv(env_path)
+    logbook = _resolve_input(args.logbook, "logs/alerts.csv")
+    rows = read_rows(logbook)
     if not rows:
         print("no dip alerts in the journal - nothing to tune")
         return 0
@@ -177,7 +202,7 @@ async def run(args: argparse.Namespace) -> int:
     # (KALSHI_PROXY / HTTPS_PROXY) - the client checks both, so pass the
     # configured one through.
     proxy = ""
-    config_path = Path(args.config)
+    config_path = _resolve_input(args.config, "config.yaml")
     if config_path.exists():
         try:
             proxy = str(_yaml_get(config_path, "kalshi.proxy") or "")
