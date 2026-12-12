@@ -182,12 +182,13 @@ def evaluate_dip(ctx: SetupContext) -> Optional[Candidate]:
         return None
 
     # Distance to the target.  "gap" is the hole the price has to climb
-    # back out of (0 when it is already above the target).
-    distance_pct = abs(ctx.price - ctx.target) / ctx.target * 100.0
+    # back out of (0 when it is already above the target).  The gap guard
+    # only looks at that hole: a config that allows a dip above the
+    # target must not be rejected for being far away from it.
     gap_pct = max(0.0, (ctx.target - ctx.price) / ctx.target * 100.0)
-    if max_gap_pct and distance_pct > max_gap_pct:
+    if max_gap_pct and gap_pct > max_gap_pct:
         ctx.last_reason = (
-            f"price is {distance_pct:.3f}% away from target {ctx.target:.3f} "
+            f"price is {gap_pct:.3f}% below target {ctx.target:.3f} "
             f"(max {max_gap_pct}%)"
         )
         return None

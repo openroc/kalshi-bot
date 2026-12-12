@@ -105,7 +105,7 @@ def test_dip_ignored_when_gap_to_target_is_too_wide(contract):
     series = series_from([(now - 120, 2625.0), (now - 30, 2626.0), (now, 2630.0)])
     ctx = make_context(contract, series, now, ask_yes=10, settings=DIP_GUARDS)
     assert evaluate_dip(ctx) is None
-    assert "away from target" in ctx.last_reason
+    assert "below target" in ctx.last_reason
 
 
 def test_dip_ignored_when_bounce_does_not_cover_the_gap(contract):
@@ -149,7 +149,7 @@ def test_dip_guards_are_off_when_not_configured(contract):
     # ... and the very same series is rejected once the guard is enabled.
     ctx2 = make_context(contract, series, now, ask_yes=10, settings=DIP_GUARDS)
     assert evaluate_dip(ctx2) is None
-    assert "away from target" in ctx2.last_reason
+    assert "below target" in ctx2.last_reason
 
 
 # ------------------------------------------------------------------ Setup B
