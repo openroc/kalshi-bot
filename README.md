@@ -21,16 +21,22 @@ triggers.
 
 | Setup | Condition (all configurable per asset) | Alert |
 |---|---|---|
-| **A - Dip Reversal** | price below the contract target **and** YES ask between 5¢ and 15¢ **and** 4–10 min left **and** the price bounced ≥ 0.1 % in the last 60 s **and** the price is within 0.25 % of the target **and** the bounce covers ≥ 50 % of that gap | Buy YES, hold to expiry |
+| **A - Dip Reversal** | price below the contract target **and** YES ask between 5¢ and 15¢ **and** 4–10 min left **and** the price bounced ≥ 0.1 % in the last 60 s **and** the price is within 0.25 % of the target **and** the bounce covers ≥ 50 % of that gap | Buy YES, TP +5¢ (held to expiry when no spike comes) |
 | **B - Momentum Scalp** | underlying moved ≥ X % in 30–60 s **and** the odds moved < Y¢ (i.e. odds lag behind) **and** 5–12 min left **and** entry ≤ 40¢ | Buy YES/NO in the direction of the move, TP +10–15¢ |
 | **C - Overreaction Fade** | ≥ 10 min left **and** price spiked ≥ 0.05 % past the target **and** YES ≥ 88¢ (or ≤ 12¢) | Buy the cheap side at ≤ 12¢ |
 
-**Why the dip setup is guarded:** it is held to expiry, so it only pays when
-the settlement price is back at the target. A 0.13 % bounce on a 0.5 % hole is
+**Why the dip setup is guarded:** without a spike the dip is held to expiry, so
+it only pays when the settlement price is back at the target. A 0.13 % bounce
+on a 0.5 % hole is
 not a recovery — it fires the alert and then quietly loses. The three guards
 (`min_entry_cents`, `max_gap_pct`, `min_bounce_vs_gap_ratio`) keep the setup
 on shallow dips whose bounce actually closes the gap. All three default to
 `0` (= no limit), so an old config keeps the old behaviour.
+
+**Why the dip has a take profit:** on the recorded alerts the dip was the only
+setup without an exit, and 5 of 5 dips lost (−47¢): a dip contract spikes for a
+moment and then collapses back to ~0¢. The dip now takes a +5¢ profit during
+the spike and only falls back to the expiry when no spike comes (see 4 and 7.3).
 
 Optional **filters** (each on/off; when on, **all** of them must agree):
 
@@ -312,6 +318,44 @@ last line of defence the engine downgrades any alert whose take profit would
 sit above the payout cap to "hold to expiry" instead of sending a dead
 instruction.
 
+### The dip take profit (setup A)
+
+Setup A (dip reversal) used to be the only setup without an exit: it was held
+to the expiry and paid only when the settlement price came back to the target.
+On the recorded alerts that never happened - **5 of 5 dips lost (-47¢)**.
+
+The recorded price path explains it: a dip contract spikes for a moment and
+then collapses back towards zero (all five ended at ~0¢). Holding to the expiry
+meant holding a contract that was already worthless. The dip therefore carries
+a take profit of **5¢** (`dip.take_profit_cents` in `config.yaml`, tunable at
+runtime with `/set <asset> dip_tp <cents>`), so the profit is taken during the
+spike. When no spike comes the position is still held to expiry - the old
+behaviour. A take profit that would need a price above the 100¢ payout cap is
+dropped and the alert falls back to "hold to expiry".
+
+The 5¢ default comes from a read-only replay of those five alerts
+(`scripts/tune_dip_tp.py`, see 7.3):
+
+| take profit | hits (strict) | P/L (strict) | hits (wide) | P/L (wide) |
+|---|---|---|---|---|
+| 3¢ | 3 | -17¢ | 5 | +15¢ |
+| 4¢ | 3 | -14¢ | 5 | +20¢ |
+| **5¢** | **3** | **-11¢** | 4 | +7¢ |
+| 6¢ | 2 | -18¢ | 4 | +11¢ |
+| 8¢ | 2 | -14¢ | 3 | +7¢ |
+| 9¢ | 2 | -12¢ | 3 | +10¢ |
+| hold to expiry | – | -47¢ | – | -47¢ |
+
+`strict` counts only the candles after the alert minute (the pessimistic end:
+the spike was already over when the alert fired), `wide` counts the alert
+minute as well (the spike came after the alert). The real result sits between
+the two. 5¢ is the best level under the strict reading and does not depend on
+a knife-edge hit; 4¢ looks better on paper, but its extra hit needs the ask to
+touch exactly 17¢, which an 8-second poll would usually miss.
+
+Caveat: the sample is five alerts. This exposes structure, not an edge - re-tune
+with 7.3 as more dips arrive.
+
 ---
 
 ## 5. Telegram commands (your chat id only)
@@ -330,6 +374,7 @@ Aliases: setups `a/dip`, `b/momentum`, `c/fade`; filters `trend/htf`,
 `correlation/corr`, `dxy/dollar`.
 Settings: `max_entry`, `min_entry`, `bounce_pct`, `bounce_window`,
 `dip_min_minutes`, `dip_max_minutes`, `dip_max_gap`, `dip_bounce_ratio`,
+`dip_tp`,
 `move_pct`, `momentum_window`, `max_odds_move`,
 `momentum_min_minutes`, `momentum_max_minutes`, `momentum_max_entry`,
 `tp_cents`, `fade_min_minutes`,
@@ -355,7 +400,8 @@ assets:
       symbol: "Metal.XAU/USD"       # index feed needs an extra entitlement
     setups:
       dip:     { enabled: true, max_entry_cents: 15, min_entry_cents: 5,
-                max_gap_pct: 0.25, min_bounce_vs_gap_ratio: 0.5, ... }
+                max_gap_pct: 0.25, min_bounce_vs_gap_ratio: 0.5,
+                take_profit_cents: 5, ... }
       momentum:{ enabled: true, move_pct: 0.15, window_s: 45,
                 max_entry_cents: 40, ... }
       fade:    { enabled: true, extreme_cents: 88, cheap_cents: 12, ... }
@@ -522,6 +568,27 @@ What you get:
 The probe needs network access to Kalshi (through `kalshi.proxy` if your
 host cannot reach it directly).
 
+### 7.3 Re-tuning the dip take profit (read-only)
+
+`scripts/tune_dip_tp.py` replays the real price path of every dip alert in the
+journal and shows what a different take profit would have produced:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\tune_dip_tp.py
+.\.venv\Scripts\python.exe scripts\tune_dip_tp.py --logbook logs\alerts.csv --levels 1-12
+```
+
+It reads the journal and asks Kalshi for the public candlesticks of those
+contracts (`GET /series/{series}/markets/{ticker}/candlesticks`) through the
+same read-only client the bot uses, so the read-only guard applies. The
+journal is not modified.
+
+Two readings are printed for every level: `strict` (only the candles after the
+alert minute) and `wide` (the alert minute included). They bracket the
+sampling uncertainty of the 8-second poll - the real result sits between them.
+The last candle of a settled market reports a 100¢ ask; that is a settlement
+sentinel and not a tradable quote, so it is dropped.
+
 ---
 
 ## 8. Run it 24/7 on a VPS
@@ -679,10 +746,16 @@ k15m/
   replay.py         recorder, replay driver, synthetic demo session
   telegram.py       Bot API send + long-poll commands
   logbook.py        CSV journal
+  report.py         read-only P/L report over the journal
+  reconcile.py      read-only comparison against Kalshi's official results
+  tune_dip_tp.py    read-only counterfactual for the dip take profit
   main.py           CLI (live / paper / replay / demo / probe)
 scripts/
   probe_kalshi.py   connectivity diagnostics for the server
   probe_pyth.py     raw Pyth Lazer messages / entitlement check
+  report_pnl.py     P/L report for any journal CSV
+  reconcile_settlements.py  journal vs. Kalshi's official results
+  tune_dip_tp.py    re-tune the dip take profit from the journal
 deploy/
   setup_ubuntu.sh   one-shot Ubuntu VPS setup
   k15m.service      systemd unit

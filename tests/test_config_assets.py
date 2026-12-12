@@ -62,10 +62,11 @@ def test_every_enabled_asset_has_all_three_setups() -> None:
             cfg = config.setup_cfg(name, setup)
             assert cfg, f"{name}: setup {setup} is missing"
             assert "enabled" in cfg, f"{name}.{setup}: no enabled flag"
-            # The dip setup holds to expiry, so it has no take profit;
-            # the two scalping setups must define one.
-            key = "max_entry_cents" if setup == "dip" else "take_profit_cents"
-            assert key in cfg, f"{name}.{setup}: no {key}"
+            # Every setup needs a take profit (the dip got one as well: it
+            # used to be the only setup held to expiry).
+            assert "take_profit_cents" in cfg, f"{name}.{setup}: no take_profit_cents"
+            if setup == "dip":
+                assert "max_entry_cents" in cfg, f"{name}.dip: no max_entry_cents"
 
 
 def test_crypto_assets_use_the_crypto_pyth_symbols() -> None:
@@ -110,9 +111,10 @@ def test_dip_blocks_carry_the_three_guards() -> None:
     """
     Every dip block must set the three entry guards.
 
-    The dip setup is held to expiry, so it only pays when the settlement
-    price is back at the target.  Without these guards the bot alerts on
-    deep holes that a small bounce cannot close.
+    The dip now has a take profit, but when no spike comes it is still
+    held to expiry and only pays when the settlement price is back at
+    the target.  Without these guards the bot alerts on deep holes that
+    a small bounce cannot close.
     """
     config = _config()
     for name in config.asset_names:

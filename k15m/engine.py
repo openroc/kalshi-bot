@@ -903,6 +903,6 @@ class Engine:
             lines.append(f"  {name}: {state}")
         lines.append("\n<b>Key numbers</b>")
         for asset in self.assets:
-            for alias in ("max_entry", "bounce_pct", "move_pct", "tp_cents", "fade_cheap"):
+            for alias in ("max_entry", "bounce_pct", "move_pct", "tp_cents", "dip_tp", "fade_cheap"):
                 lines.append(f"  {asset}.{alias}: {self.config.describe_setting(asset, alias)}")
         return lines

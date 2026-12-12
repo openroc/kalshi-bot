@@ -138,9 +138,10 @@ def evaluate_dip(ctx: SetupContext) -> Optional[Candidate]:
     """
     Dip reversal: price below target, YES ask cheap, price bouncing back.
 
-    This setup is held to expiry, so it only pays when the settlement
-    price is back at (or above) the target.  A small bounce on a deep
-    hole is not a recovery, which is why three extra guards exist:
+    This setup is held to expiry by default, so it only pays when the
+    settlement price is back at (or above) the target.  A small bounce
+    on a deep hole is not a recovery, which is why three extra guards
+    exist:
 
       * ``min_entry_cents``       - a 2c contract is a lottery ticket, not
                                     a dip; refuse to alert on those.
@@ -152,6 +153,12 @@ def evaluate_dip(ctx: SetupContext) -> Optional[Candidate]:
 
     All three default to 0 (= "no limit"), so a config that does not set
     them keeps the old behaviour.
+
+    ``take_profit_cents`` is optional and defaults to 0 (= hold to
+    expiry).  When it is set, the dip becomes a scalp on the bounce:
+    the contract spikes for a moment and then collapses back towards
+    zero, so the profit has to be taken while the spike is still there.
+    See ``scripts/tune_dip_tp.py`` for how the default was derived.
     """
     s = ctx.settings
     max_entry = int(s.get("max_entry_cents", 15))
@@ -164,6 +171,7 @@ def evaluate_dip(ctx: SetupContext) -> Optional[Candidate]:
     require_below = bool(s.get("require_price_below_target", True))
     max_gap_pct = float(s.get("max_gap_pct", 0) or 0)
     min_ratio = float(s.get("min_bounce_vs_gap_ratio", 0) or 0)
+    tp_cents = int(s.get("take_profit_cents", 0) or 0)
 
     if ctx.ask_yes is None or ctx.price is None or ctx.target is None:
         ctx.last_reason = "no price/ask/target yet"
@@ -177,6 +185,11 @@ def evaluate_dip(ctx: SetupContext) -> Optional[Candidate]:
     if min_entry and ctx.ask_yes < min_entry:
         ctx.last_reason = f"YES ask {ctx.ask_yes}c < {min_entry}c (too cheap to enter)"
         return None
+    # A binary pays at most 100c, so a take profit that needs a price
+    # above the payout cap can never be filled.  Fall back to holding to
+    # expiry instead of quoting a dead target.
+    if tp_cents and int(ctx.ask_yes) + tp_cents >= MAX_PAYOUT_CENTS:
+        tp_cents = 0
     if require_below and not (ctx.price < ctx.target):
         ctx.last_reason = f"price {ctx.price:.2f} not below target {ctx.target:.2f}"
         return None
@@ -223,6 +236,8 @@ def evaluate_dip(ctx: SetupContext) -> Optional[Candidate]:
     if gap_pct > 0:
         coverage = bounce / gap_pct * 100.0 if gap_pct else 0.0
         reasons.insert(1, f"gap to target {gap_pct:.3f}%, bounce covers {coverage:.0f}% of it")
+    if tp_cents:
+        reasons.append(f"take profit at {int(ctx.ask_yes) + tp_cents}c")
 
     return Candidate(
         asset=ctx.asset,
@@ -230,7 +245,7 @@ def evaluate_dip(ctx: SetupContext) -> Optional[Candidate]:
         direction="YES",
         entry_ask=int(ctx.ask_yes),
         max_entry=max_entry,
-        take_profit_cents=0,  # Setup A holds to expiry by default
+        take_profit_cents=tp_cents,
         target_price=ctx.target,
         price_at_alert=ctx.price,
         minutes_left=ctx.minutes_left,

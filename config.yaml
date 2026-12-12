@@ -132,12 +132,20 @@ assets:
         bounce_window_s: 60          # bounce measured over this many seconds
         min_bounce_from_low: false   # false = the 60s NET move must be >= bounce_pct
         require_price_below_target: true
-        # The dip is held to expiry, so it only pays when the settlement
-        # price is back at the target.  These two guards keep it honest:
-        # only shallow dips qualify, and the bounce has to cover a share
-        # of the hole the price still has to climb out of.
+        # The dip is held to expiry when no take profit is set, so it then
+        # only pays when the settlement price is back at the target.
+        # These two guards keep it honest: only shallow dips qualify, and
+        # the bounce has to cover a share of the hole the price still has
+        # to climb out of.
         max_gap_pct: 0.25            # price may be at most this far from the target
         min_bounce_vs_gap_ratio: 0.5 # bounce must cover >= this share of the gap
+        # Take profit for the dip, in cents on top of the entry price.
+        # A dip contract spikes for a moment and then collapses back
+        # towards zero, so the profit has to be taken during the spike
+        # instead of waiting for the settlement.  5c was the best of
+        # 3..10c on the recorded dip alerts (see scripts/tune_dip_tp.py);
+        # 0 means "hold to expiry" and keeps the old behaviour.
+        take_profit_cents: 5
 
       # Setup B -- Momentum Scalp
       momentum:
@@ -188,12 +196,20 @@ assets:
         bounce_window_s: 60
         min_bounce_from_low: false   # false = the 60s NET move must be >= bounce_pct
         require_price_below_target: true
-        # The dip is held to expiry, so it only pays when the settlement
-        # price is back at the target.  These two guards keep it honest:
-        # only shallow dips qualify, and the bounce has to cover a share
-        # of the hole the price still has to climb out of.
+        # The dip is held to expiry when no take profit is set, so it then
+        # only pays when the settlement price is back at the target.
+        # These two guards keep it honest: only shallow dips qualify, and
+        # the bounce has to cover a share of the hole the price still has
+        # to climb out of.
         max_gap_pct: 0.25            # price may be at most this far from the target
         min_bounce_vs_gap_ratio: 0.5 # bounce must cover >= this share of the gap
+        # Take profit for the dip, in cents on top of the entry price.
+        # A dip contract spikes for a moment and then collapses back
+        # towards zero, so the profit has to be taken during the spike
+        # instead of waiting for the settlement.  5c was the best of
+        # 3..10c on the recorded dip alerts (see scripts/tune_dip_tp.py);
+        # 0 means "hold to expiry" and keeps the old behaviour.
+        take_profit_cents: 5
 
       momentum:
         enabled: true
@@ -263,12 +279,20 @@ assets:
         bounce_window_s: 60
         min_bounce_from_low: false   # false = the 60s NET move must be >= bounce_pct
         require_price_below_target: true
-        # The dip is held to expiry, so it only pays when the settlement
-        # price is back at the target.  These two guards keep it honest:
-        # only shallow dips qualify, and the bounce has to cover a share
-        # of the hole the price still has to climb out of.
+        # The dip is held to expiry when no take profit is set, so it then
+        # only pays when the settlement price is back at the target.
+        # These two guards keep it honest: only shallow dips qualify, and
+        # the bounce has to cover a share of the hole the price still has
+        # to climb out of.
         max_gap_pct: 0.25            # price may be at most this far from the target
         min_bounce_vs_gap_ratio: 0.5 # bounce must cover >= this share of the gap
+        # Take profit for the dip, in cents on top of the entry price.
+        # A dip contract spikes for a moment and then collapses back
+        # towards zero, so the profit has to be taken during the spike
+        # instead of waiting for the settlement.  5c was the best of
+        # 3..10c on the recorded dip alerts (see scripts/tune_dip_tp.py);
+        # 0 means "hold to expiry" and keeps the old behaviour.
+        take_profit_cents: 5
 
       momentum:
         enabled: true
@@ -314,12 +338,20 @@ assets:
         bounce_window_s: 60
         min_bounce_from_low: false   # false = the 60s NET move must be >= bounce_pct
         require_price_below_target: true
-        # The dip is held to expiry, so it only pays when the settlement
-        # price is back at the target.  These two guards keep it honest:
-        # only shallow dips qualify, and the bounce has to cover a share
-        # of the hole the price still has to climb out of.
+        # The dip is held to expiry when no take profit is set, so it then
+        # only pays when the settlement price is back at the target.
+        # These two guards keep it honest: only shallow dips qualify, and
+        # the bounce has to cover a share of the hole the price still has
+        # to climb out of.
         max_gap_pct: 0.25            # price may be at most this far from the target
         min_bounce_vs_gap_ratio: 0.5 # bounce must cover >= this share of the gap
+        # Take profit for the dip, in cents on top of the entry price.
+        # A dip contract spikes for a moment and then collapses back
+        # towards zero, so the profit has to be taken during the spike
+        # instead of waiting for the settlement.  5c was the best of
+        # 3..10c on the recorded dip alerts (see scripts/tune_dip_tp.py);
+        # 0 means "hold to expiry" and keeps the old behaviour.
+        take_profit_cents: 5
 
       momentum:
         enabled: true
@@ -365,12 +397,20 @@ assets:
         bounce_window_s: 60
         min_bounce_from_low: false   # false = the 60s NET move must be >= bounce_pct
         require_price_below_target: true
-        # The dip is held to expiry, so it only pays when the settlement
-        # price is back at the target.  These two guards keep it honest:
-        # only shallow dips qualify, and the bounce has to cover a share
-        # of the hole the price still has to climb out of.
+        # The dip is held to expiry when no take profit is set, so it then
+        # only pays when the settlement price is back at the target.
+        # These two guards keep it honest: only shallow dips qualify, and
+        # the bounce has to cover a share of the hole the price still has
+        # to climb out of.
         max_gap_pct: 0.25            # price may be at most this far from the target
         min_bounce_vs_gap_ratio: 0.5 # bounce must cover >= this share of the gap
+        # Take profit for the dip, in cents on top of the entry price.
+        # A dip contract spikes for a moment and then collapses back
+        # towards zero, so the profit has to be taken during the spike
+        # instead of waiting for the settlement.  5c was the best of
+        # 3..10c on the recorded dip alerts (see scripts/tune_dip_tp.py);
+        # 0 means "hold to expiry" and keeps the old behaviour.
+        take_profit_cents: 5
 
       momentum:
         enabled: true
@@ -416,12 +456,20 @@ assets:
         bounce_window_s: 60
         min_bounce_from_low: false   # false = the 60s NET move must be >= bounce_pct
         require_price_below_target: true
-        # The dip is held to expiry, so it only pays when the settlement
-        # price is back at the target.  These two guards keep it honest:
-        # only shallow dips qualify, and the bounce has to cover a share
-        # of the hole the price still has to climb out of.
+        # The dip is held to expiry when no take profit is set, so it then
+        # only pays when the settlement price is back at the target.
+        # These two guards keep it honest: only shallow dips qualify, and
+        # the bounce has to cover a share of the hole the price still has
+        # to climb out of.
         max_gap_pct: 0.25            # price may be at most this far from the target
         min_bounce_vs_gap_ratio: 0.5 # bounce must cover >= this share of the gap
+        # Take profit for the dip, in cents on top of the entry price.
+        # A dip contract spikes for a moment and then collapses back
+        # towards zero, so the profit has to be taken during the spike
+        # instead of waiting for the settlement.  5c was the best of
+        # 3..10c on the recorded dip alerts (see scripts/tune_dip_tp.py);
+        # 0 means "hold to expiry" and keeps the old behaviour.
+        take_profit_cents: 5
 
       momentum:
         enabled: true
@@ -470,12 +518,20 @@ assets:
         bounce_window_s: 60
         min_bounce_from_low: false   # false = the 60s NET move must be >= bounce_pct
         require_price_below_target: true
-        # The dip is held to expiry, so it only pays when the settlement
-        # price is back at the target.  These two guards keep it honest:
-        # only shallow dips qualify, and the bounce has to cover a share
-        # of the hole the price still has to climb out of.
+        # The dip is held to expiry when no take profit is set, so it then
+        # only pays when the settlement price is back at the target.
+        # These two guards keep it honest: only shallow dips qualify, and
+        # the bounce has to cover a share of the hole the price still has
+        # to climb out of.
         max_gap_pct: 0.25            # price may be at most this far from the target
         min_bounce_vs_gap_ratio: 0.5 # bounce must cover >= this share of the gap
+        # Take profit for the dip, in cents on top of the entry price.
+        # A dip contract spikes for a moment and then collapses back
+        # towards zero, so the profit has to be taken during the spike
+        # instead of waiting for the settlement.  5c was the best of
+        # 3..10c on the recorded dip alerts (see scripts/tune_dip_tp.py);
+        # 0 means "hold to expiry" and keeps the old behaviour.
+        take_profit_cents: 5
 
       momentum:
         enabled: true
@@ -522,12 +578,20 @@ assets:
         bounce_window_s: 60
         min_bounce_from_low: false   # false = the 60s NET move must be >= bounce_pct
         require_price_below_target: true
-        # The dip is held to expiry, so it only pays when the settlement
-        # price is back at the target.  These two guards keep it honest:
-        # only shallow dips qualify, and the bounce has to cover a share
-        # of the hole the price still has to climb out of.
+        # The dip is held to expiry when no take profit is set, so it then
+        # only pays when the settlement price is back at the target.
+        # These two guards keep it honest: only shallow dips qualify, and
+        # the bounce has to cover a share of the hole the price still has
+        # to climb out of.
         max_gap_pct: 0.25            # price may be at most this far from the target
         min_bounce_vs_gap_ratio: 0.5 # bounce must cover >= this share of the gap
+        # Take profit for the dip, in cents on top of the entry price.
+        # A dip contract spikes for a moment and then collapses back
+        # towards zero, so the profit has to be taken during the spike
+        # instead of waiting for the settlement.  5c was the best of
+        # 3..10c on the recorded dip alerts (see scripts/tune_dip_tp.py);
+        # 0 means "hold to expiry" and keeps the old behaviour.
+        take_profit_cents: 5
 
       momentum:
         enabled: true
@@ -574,12 +638,20 @@ assets:
         bounce_window_s: 60
         min_bounce_from_low: false   # false = the 60s NET move must be >= bounce_pct
         require_price_below_target: true
-        # The dip is held to expiry, so it only pays when the settlement
-        # price is back at the target.  These two guards keep it honest:
-        # only shallow dips qualify, and the bounce has to cover a share
-        # of the hole the price still has to climb out of.
+        # The dip is held to expiry when no take profit is set, so it then
+        # only pays when the settlement price is back at the target.
+        # These two guards keep it honest: only shallow dips qualify, and
+        # the bounce has to cover a share of the hole the price still has
+        # to climb out of.
         max_gap_pct: 0.25            # price may be at most this far from the target
         min_bounce_vs_gap_ratio: 0.5 # bounce must cover >= this share of the gap
+        # Take profit for the dip, in cents on top of the entry price.
+        # A dip contract spikes for a moment and then collapses back
+        # towards zero, so the profit has to be taken during the spike
+        # instead of waiting for the settlement.  5c was the best of
+        # 3..10c on the recorded dip alerts (see scripts/tune_dip_tp.py);
+        # 0 means "hold to expiry" and keeps the old behaviour.
+        take_profit_cents: 5
 
       momentum:
         enabled: true

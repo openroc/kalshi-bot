@@ -27,6 +27,7 @@ SETTING_ALIASES: Dict[str, tuple] = {
     "dip_max_minutes": ("dip", "max_minutes_left"),
     "dip_max_gap": ("dip", "max_gap_pct"),
     "dip_bounce_ratio": ("dip", "min_bounce_vs_gap_ratio"),
+    "dip_tp": ("dip", "take_profit_cents"),
     # Setup B -- momentum scalp
     "move_pct": ("momentum", "move_pct"),
     "momentum_window": ("momentum", "window_s"),
