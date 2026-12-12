@@ -272,6 +272,9 @@ The same line also covers the "nothing to do at all" cases:
 | Line | Meaning |
 |---|---|
 | `[gold] no contract discovered yet` | Kalshi has not returned a contract for this series yet (proxy problem, wrong series ticker, or the discovery loop is still starting) |
+| `[gold] no open window for KXGOLD15M (next listed window closes 2026-12-13T02:00:00Z)` | Kalshi is not listing any window of the series right now – the bot is waiting for the next one, nothing is broken |
+| `[gold] Kalshi lists no window for KXGOLD15M right now` | the series has no listed window at all (an upstream listing gap) |
+| `[gold] Kalshi API error: connection refused` | the market feed itself is unreachable (proxy / network) |
 | `[gold] price feed stale (120s old)` | the Pyth feed stopped; alerts are paused on purpose |
 | `[gold] outside trading hours` | the session window is closed |
 | `[gold] volume 0 below the minimum 100` | the liquidity gate blocked the contract |

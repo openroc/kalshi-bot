@@ -380,6 +380,7 @@ async def run_live(args: argparse.Namespace) -> int:
                     for asset, manager in managers.items():
                         if manager.current:
                             engine.set_contract(asset, manager.current)
+                        engine.kalshi_status[asset] = manager.status_reason
                     engine.kalshi_error = client.last_error
                     tickers = {m.ticker for m in managers.values() if m.current}
                     if tickers:

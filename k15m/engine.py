@@ -148,6 +148,9 @@ class Engine:
         # watch the market feed (a dead Kalshi feed means no alerts at all).
         self.kalshi_attached = False
         self.kalshi_error: Optional[str] = None
+        # Per asset: why Kalshi has no contract for us right now ("Kalshi
+        # lists no window for KXGOLD15M right now", "API error: ...").
+        self.kalshi_status: Dict[str, str] = {}
         self._contract_missing_since: Dict[str, float] = {}
         # Open alerts, keyed like _fired_at.
         self._active: Dict[str, ActiveAlert] = {}
@@ -436,7 +439,11 @@ class Engine:
             if self.contracts.get(asset) is None:
                 since = self._contract_missing_since.setdefault(asset, now)
                 if (now - since) >= 60:
-                    reason = self.kalshi_error or "no market data returned"
+                    reason = (
+                        self.kalshi_status.get(asset)
+                        or self.kalshi_error
+                        or "no market data returned"
+                    )
                     await self._health_send(
                         f"kalshi:{asset}", asset, f"no contract data from Kalshi ({reason})", now,
                         kind="no-contract",
@@ -507,7 +514,7 @@ class Engine:
             self._watch_notes.pop(asset, None)
             if contract is None or series is None:
                 self._watch_notes[asset] = (
-                    "no contract discovered yet"
+                    (self.kalshi_status.get(asset) or "no contract discovered yet")
                     if contract is None
                     else "no price feed yet"
                 )

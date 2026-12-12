@@ -849,6 +849,10 @@ class ContractManager:
         self._task: Optional[asyncio.Task] = None
         self._stopping = False
         self.on_change = None
+        # Why there is no contract (yet).  Kalshi sometimes does not list any
+        # window of a series for hours or even a day; the log has to say
+        # that instead of a vague "no market data returned".
+        self.status_reason: str = ""
 
     @property
     def ticker(self) -> Optional[str]:
@@ -896,6 +900,13 @@ class ContractManager:
         if not markets:
             markets = await self._events_fallback()
         if not markets:
+            # Nothing at all for this series: either the API failed, or Kalshi
+            # is not listing any window of the series right now.
+            error = getattr(self.client, "last_error", None)
+            if error:
+                self.status_reason = f"Kalshi API error: {error}"
+            else:
+                self.status_reason = f"Kalshi lists no window for {self.series_ticker} right now"
             return self.current
 
         candidates = [parse_contract(m, self.series_ticker) for m in markets if m.get("ticker")]
@@ -909,8 +920,10 @@ class ContractManager:
             # published its strike - before that there is nothing to alert on.
             upcoming = [c for c in candidates if c.close_time > now and c.target_price]
             if not upcoming:
+                self.status_reason = self._no_live_reason(candidates, now)
                 return self.current
             chosen = min(upcoming, key=lambda c: (c.close_time, -c.strike_minute))
+        self.status_reason = ""
 
         changed = self.current is None or chosen.ticker != self.current.ticker
         self.current = chosen
@@ -924,6 +937,21 @@ class ContractManager:
             if self.on_change:
                 self.on_change(self.asset, chosen)
         return chosen
+
+    def _no_live_reason(self, candidates: List[Contract], now: float) -> str:
+        """
+        Why there is no tradeable window, in words the log can use.
+
+        Kalshi publishes the windows of a series ahead of time, but sometimes
+        it skips hours (or a whole day) - then the honest answer is "the next
+        window closes at <time>", not "something went wrong".
+        """
+        future = [c for c in candidates if c.close_time > now]
+        if not future:
+            return f"no open window for {self.series_ticker} (no window left to trade)"
+        next_close = min(c.close_time for c in future)
+        stamp = datetime.fromtimestamp(next_close, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return f"no open window for {self.series_ticker} (next listed window closes {stamp})"
 
     async def _events_fallback(self) -> List[Dict[str, Any]]:
         events = await self.client.get_events(self.series_ticker, status="open", limit=20)

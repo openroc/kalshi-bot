@@ -174,15 +174,19 @@ def test_to_cents_still_normalises_dollars():
 class _StubClient:
     """Minimal stand-in for KalshiClient (no network in tests)."""
 
-    def __init__(self, markets):
+    def __init__(self, markets, last_error=None):
         self._markets = markets
         self.calls = []
+        self.last_error = last_error
 
     async def get_markets(self, series_ticker, status="open", limit=100):
         self.calls.append((series_ticker, status, limit))
         if status == "open":
             return [m for m in self._markets if m.get("status") == "active"]
         return list(self._markets)
+
+    async def get_events(self, series_ticker, status=None, limit=20):
+        return []
 
     async def get_market(self, ticker):
         for market in self._markets:
@@ -221,3 +225,40 @@ def test_discover_falls_back_to_the_whole_series_when_open_is_empty():
     # bot must keep waiting instead of switching to a useless contract.
     assert contract is None
     assert client.calls[1][:2] == ("KXGOLD15M", None)
+
+
+def test_discover_names_the_next_listed_window():
+    """Kalshi sometimes skips hours: the log must say when the next window is."""
+    manager, client = _manager([UPCOMING_MARKET])
+    now = _iso("2026-12-11T09:50:00Z")
+
+    contract = asyncio.run(manager.discover(force=True, now=now))
+
+    assert contract is None
+    assert "no open window for KXGOLD15M" in manager.status_reason
+    assert "next listed window closes 2026-12-11T22:00:00Z" in manager.status_reason
+
+
+def test_discover_explains_a_series_without_any_listed_window():
+    """No markets at all is not an error - it is a gap in Kalshi's listing."""
+    manager, client = _manager([])
+    now = _iso("2026-12-11T09:50:00Z")
+
+    contract = asyncio.run(manager.discover(force=True, now=now))
+
+    assert contract is None
+    assert "lists no window for KXGOLD15M" in manager.status_reason
+
+
+def test_discover_reports_a_real_api_error():
+    """A broken connection must not be reported as "no window listed"."""
+    from k15m.kalshi import ContractManager, MarketBook
+
+    client = _StubClient([], last_error="connection refused")
+    manager = ContractManager("gold", "KXGOLD15M", client, MarketBook())
+    now = _iso("2026-12-11T09:50:00Z")
+
+    contract = asyncio.run(manager.discover(force=True, now=now))
+
+    assert contract is None
+    assert "Kalshi API error: connection refused" in manager.status_reason
