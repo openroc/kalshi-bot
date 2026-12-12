@@ -135,15 +135,35 @@ class Candidate:
 
 # --------------------------------------------------------------- Setup A
 def evaluate_dip(ctx: SetupContext) -> Optional[Candidate]:
-    """Dip reversal: price below target, YES ask cheap, price bouncing back."""
+    """
+    Dip reversal: price below target, YES ask cheap, price bouncing back.
+
+    This setup is held to expiry, so it only pays when the settlement
+    price is back at (or above) the target.  A small bounce on a deep
+    hole is not a recovery, which is why three extra guards exist:
+
+      * ``min_entry_cents``       - a 2c contract is a lottery ticket, not
+                                    a dip; refuse to alert on those.
+      * ``max_gap_pct``           - only shallow dips qualify: the price
+                                    may not be too far away from the target.
+      * ``min_bounce_vs_gap_ratio`` - the bounce has to cover a share of
+                                    the hole the price must climb out of,
+                                    otherwise the setup fires on noise.
+
+    All three default to 0 (= "no limit"), so a config that does not set
+    them keeps the old behaviour.
+    """
     s = ctx.settings
     max_entry = int(s.get("max_entry_cents", 15))
+    min_entry = int(s.get("min_entry_cents", 0) or 0)
     min_left = float(s.get("min_minutes_left", 4))
     max_left = float(s.get("max_minutes_left", 8))
     bounce_pct = float(s.get("bounce_pct", 0.1))
     bounce_window = float(s.get("bounce_window_s", 60))
     min_from_low = bool(s.get("min_bounce_from_low", True))
     require_below = bool(s.get("require_price_below_target", True))
+    max_gap_pct = float(s.get("max_gap_pct", 0) or 0)
+    min_ratio = float(s.get("min_bounce_vs_gap_ratio", 0) or 0)
 
     if ctx.ask_yes is None or ctx.price is None or ctx.target is None:
         ctx.last_reason = "no price/ask/target yet"
@@ -154,8 +174,22 @@ def evaluate_dip(ctx: SetupContext) -> Optional[Candidate]:
     if ctx.ask_yes > max_entry:
         ctx.last_reason = f"YES ask {ctx.ask_yes}c > {max_entry}c"
         return None
+    if min_entry and ctx.ask_yes < min_entry:
+        ctx.last_reason = f"YES ask {ctx.ask_yes}c < {min_entry}c (too cheap to enter)"
+        return None
     if require_below and not (ctx.price < ctx.target):
         ctx.last_reason = f"price {ctx.price:.2f} not below target {ctx.target:.2f}"
+        return None
+
+    # Distance to the target.  "gap" is the hole the price has to climb
+    # back out of (0 when it is already above the target).
+    distance_pct = abs(ctx.price - ctx.target) / ctx.target * 100.0
+    gap_pct = max(0.0, (ctx.target - ctx.price) / ctx.target * 100.0)
+    if max_gap_pct and distance_pct > max_gap_pct:
+        ctx.last_reason = (
+            f"price is {distance_pct:.3f}% away from target {ctx.target:.3f} "
+            f"(max {max_gap_pct}%)"
+        )
         return None
 
     bounce = ctx.bounce(bounce_window, min_from_low)
@@ -167,9 +201,27 @@ def evaluate_dip(ctx: SetupContext) -> Optional[Candidate]:
     if net is None or net <= 0:
         ctx.last_reason = f"still sliding (net {net if net is None else round(net, 3)}% over {bounce_window:.0f}s)"
         return None
-    if bounce < bounce_pct:
-        ctx.last_reason = f"bounce {bounce:.3f}% < {bounce_pct}%"
+    # The bounce has to be big enough on its own AND big enough relative
+    # to the hole the price still has to close.
+    required = bounce_pct
+    if min_ratio and gap_pct > 0:
+        required = max(required, gap_pct * min_ratio)
+    if bounce < required:
+        extra = ""
+        if min_ratio and gap_pct > 0:
+            extra = f" (need {bounce_pct:.2f}% or {min_ratio:.0%} of the {gap_pct:.3f}% gap)"
+        ctx.last_reason = f"bounce {bounce:.3f}% < {required:.3f}%{extra}"
         return None
+
+    reasons = [
+        f"price {ctx.price:.3f} below target {ctx.target:.3f}",
+        f"YES ask {ctx.ask_yes}c <= {max_entry}c",
+        f"bounce {bounce:.3f}% over {bounce_window:.0f}s",
+        f"{ctx.minutes_left:.1f} min left",
+    ]
+    if gap_pct > 0:
+        coverage = bounce / gap_pct * 100.0 if gap_pct else 0.0
+        reasons.insert(1, f"gap to target {gap_pct:.3f}%, bounce covers {coverage:.0f}% of it")
 
     return Candidate(
         asset=ctx.asset,
@@ -181,13 +233,13 @@ def evaluate_dip(ctx: SetupContext) -> Optional[Candidate]:
         target_price=ctx.target,
         price_at_alert=ctx.price,
         minutes_left=ctx.minutes_left,
-        reasons=[
-            f"price {ctx.price:.3f} below target {ctx.target:.3f}",
-            f"YES ask {ctx.ask_yes}c <= {max_entry}c",
-            f"bounce {bounce:.3f}% over {bounce_window:.0f}s",
-            f"{ctx.minutes_left:.1f} min left",
-        ],
-        numbers={"bounce_pct": bounce, "net_pct": net},
+        reasons=reasons,
+        numbers={
+            "bounce_pct": bounce,
+            "net_pct": net,
+            "gap_pct": gap_pct,
+            "required_bounce_pct": required,
+        },
     )
 
 

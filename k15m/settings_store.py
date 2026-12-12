@@ -20,16 +20,20 @@ from typing import Any, Dict, Optional
 SETTING_ALIASES: Dict[str, tuple] = {
     # Setup A -- dip reversal
     "max_entry": ("dip", "max_entry_cents"),
+    "min_entry": ("dip", "min_entry_cents"),
     "bounce_pct": ("dip", "bounce_pct"),
     "bounce_window": ("dip", "bounce_window_s"),
     "dip_min_minutes": ("dip", "min_minutes_left"),
     "dip_max_minutes": ("dip", "max_minutes_left"),
+    "dip_max_gap": ("dip", "max_gap_pct"),
+    "dip_bounce_ratio": ("dip", "min_bounce_vs_gap_ratio"),
     # Setup B -- momentum scalp
     "move_pct": ("momentum", "move_pct"),
     "momentum_window": ("momentum", "window_s"),
     "max_odds_move": ("momentum", "max_odds_move_cents"),
     "momentum_min_minutes": ("momentum", "min_minutes_left"),
     "momentum_max_minutes": ("momentum", "max_minutes_left"),
+    "momentum_max_entry": ("momentum", "max_entry_cents"),
     "tp_cents": ("momentum", "take_profit_cents"),
     # Setup C -- overreaction fade
     "fade_min_minutes": ("fade", "min_minutes_left"),

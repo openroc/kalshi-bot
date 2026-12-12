@@ -74,7 +74,7 @@ telegram:
 # Global safety valves
 risk:
   # Do not fire more than one alert per asset per this many seconds.
-  per_asset_cooldown_s: 30
+  per_asset_cooldown_s: 120
   # Max alerts per asset per rolling hour (protects against feed glitches).
   max_alerts_per_hour: 20
   # Only fire alerts when the contract has traded at least this many contracts.
@@ -125,12 +125,19 @@ assets:
       dip:
         enabled: true
         max_entry_cents: 15          # YES ask must be <= this
+        min_entry_cents: 5           # ... and >= this (a 2-3c contract is a lottery ticket)
         min_minutes_left: 4          # window must have this much time left
-        max_minutes_left: 8
-        bounce_pct: 0.1              # price must bounce >= this % in window
+        max_minutes_left: 10
+        bounce_pct: 0.12             # price must bounce >= this % in window
         bounce_window_s: 60          # bounce measured over this many seconds
-        min_bounce_from_low: true    # rebound measured off the window low
+        min_bounce_from_low: false   # false = the 60s NET move must be >= bounce_pct
         require_price_below_target: true
+        # The dip is held to expiry, so it only pays when the settlement
+        # price is back at the target.  These two guards keep it honest:
+        # only shallow dips qualify, and the bounce has to cover a share
+        # of the hole the price still has to climb out of.
+        max_gap_pct: 0.25            # price may be at most this far from the target
+        min_bounce_vs_gap_ratio: 0.5 # bounce must cover >= this share of the gap
 
       # Setup B -- Momentum Scalp
       momentum:
@@ -142,19 +149,18 @@ assets:
         max_minutes_left: 12
         take_profit_cents: 12        # +[10-15] cents on the traded side
         min_ask_cents: 3             # do not alert into a 0-2c market
-        # Max entry for the scalp.  Leave it unset: it is derived as
-        # 99 - take_profit_cents, because a binary pays at most 100c and a
-        # take profit above that can never be filled.  Set it explicitly only
-        # if you want a different cap.
-        # max_entry_cents: 87
+        # Max entry for the scalp.  Unset it would be derived as
+        # 99 - take_profit_cents = 87c, i.e. risking 65c to make 12c.
+        # 40c keeps the scalp at roughly a 1:3 bet.
+        max_entry_cents: 40
 
       # Setup C -- Overreaction Fade
       fade:
         enabled: true
         min_minutes_left: 10         # only early in the window
-        spike_pct: 0.03              # price must be this far past the target
-        extreme_cents: 85            # YES >= 85c  (or <= 15c) == overreaction
-        cheap_cents: 15              # buy the cheap side at <= this
+        spike_pct: 0.05              # price must be this far past the target
+        extreme_cents: 88            # YES >= 88c  (or <= 12c) == overreaction
+        cheap_cents: 12              # buy the cheap side at <= this
         take_profit_cents: 15
         min_ask_cents: 3
 
@@ -175,12 +181,19 @@ assets:
       dip:
         enabled: true
         max_entry_cents: 15
+        min_entry_cents: 5           # ... and >= this (a 2-3c contract is a lottery ticket)
         min_minutes_left: 4
-        max_minutes_left: 8
-        bounce_pct: 0.1
+        max_minutes_left: 10
+        bounce_pct: 0.12             # price must bounce >= this % in window
         bounce_window_s: 60
-        min_bounce_from_low: true
+        min_bounce_from_low: false   # false = the 60s NET move must be >= bounce_pct
         require_price_below_target: true
+        # The dip is held to expiry, so it only pays when the settlement
+        # price is back at the target.  These two guards keep it honest:
+        # only shallow dips qualify, and the bounce has to cover a share
+        # of the hole the price still has to climb out of.
+        max_gap_pct: 0.25            # price may be at most this far from the target
+        min_bounce_vs_gap_ratio: 0.5 # bounce must cover >= this share of the gap
 
       momentum:
         enabled: true
@@ -191,14 +204,16 @@ assets:
         max_minutes_left: 12
         take_profit_cents: 12
         min_ask_cents: 3
-        # max_entry_cents: 87   # derived as 99 - take_profit_cents (see gold)
+        # Derived default would be 99 - take_profit_cents = 87c; 40c keeps
+        # the scalp at roughly a 1:3 bet (see gold).
+        max_entry_cents: 40
 
       fade:
         enabled: true
         min_minutes_left: 10
-        spike_pct: 0.03
-        extreme_cents: 85
-        cheap_cents: 15
+        spike_pct: 0.05              # price must be this far past the target
+        extreme_cents: 88            # YES >= 88c  (or <= 12c) == overreaction
+        cheap_cents: 12              # buy the cheap side at <= this
         take_profit_cents: 15
         min_ask_cents: 3
 
@@ -241,12 +256,19 @@ assets:
       dip:
         enabled: true
         max_entry_cents: 15
+        min_entry_cents: 5           # ... and >= this (a 2-3c contract is a lottery ticket)
         min_minutes_left: 4
-        max_minutes_left: 8
-        bounce_pct: 0.08
+        max_minutes_left: 10
+        bounce_pct: 0.10             # price must bounce >= this % in window
         bounce_window_s: 60
-        min_bounce_from_low: true
+        min_bounce_from_low: false   # false = the 60s NET move must be >= bounce_pct
         require_price_below_target: true
+        # The dip is held to expiry, so it only pays when the settlement
+        # price is back at the target.  These two guards keep it honest:
+        # only shallow dips qualify, and the bounce has to cover a share
+        # of the hole the price still has to climb out of.
+        max_gap_pct: 0.25            # price may be at most this far from the target
+        min_bounce_vs_gap_ratio: 0.5 # bounce must cover >= this share of the gap
 
       momentum:
         enabled: true
@@ -257,13 +279,16 @@ assets:
         max_minutes_left: 12
         take_profit_cents: 12
         min_ask_cents: 3
+        # Derived default would be 99 - take_profit_cents = 87c; 40c keeps
+        # the scalp at roughly a 1:3 bet (see gold).
+        max_entry_cents: 40
 
       fade:
         enabled: true
         min_minutes_left: 10
-        spike_pct: 0.03
-        extreme_cents: 85
-        cheap_cents: 15
+        spike_pct: 0.05              # price must be this far past the target
+        extreme_cents: 88            # YES >= 88c  (or <= 12c) == overreaction
+        cheap_cents: 12              # buy the cheap side at <= this
         take_profit_cents: 15
         min_ask_cents: 3
 
@@ -282,12 +307,19 @@ assets:
       dip:
         enabled: true
         max_entry_cents: 15
+        min_entry_cents: 5           # ... and >= this (a 2-3c contract is a lottery ticket)
         min_minutes_left: 4
-        max_minutes_left: 8
-        bounce_pct: 0.08
+        max_minutes_left: 10
+        bounce_pct: 0.10             # price must bounce >= this % in window
         bounce_window_s: 60
-        min_bounce_from_low: true
+        min_bounce_from_low: false   # false = the 60s NET move must be >= bounce_pct
         require_price_below_target: true
+        # The dip is held to expiry, so it only pays when the settlement
+        # price is back at the target.  These two guards keep it honest:
+        # only shallow dips qualify, and the bounce has to cover a share
+        # of the hole the price still has to climb out of.
+        max_gap_pct: 0.25            # price may be at most this far from the target
+        min_bounce_vs_gap_ratio: 0.5 # bounce must cover >= this share of the gap
 
       momentum:
         enabled: true
@@ -298,13 +330,16 @@ assets:
         max_minutes_left: 12
         take_profit_cents: 12
         min_ask_cents: 3
+        # Derived default would be 99 - take_profit_cents = 87c; 40c keeps
+        # the scalp at roughly a 1:3 bet (see gold).
+        max_entry_cents: 40
 
       fade:
         enabled: true
         min_minutes_left: 10
-        spike_pct: 0.03
-        extreme_cents: 85
-        cheap_cents: 15
+        spike_pct: 0.05              # price must be this far past the target
+        extreme_cents: 88            # YES >= 88c  (or <= 12c) == overreaction
+        cheap_cents: 12              # buy the cheap side at <= this
         take_profit_cents: 15
         min_ask_cents: 3
 
@@ -323,12 +358,19 @@ assets:
       dip:
         enabled: true
         max_entry_cents: 15
+        min_entry_cents: 5           # ... and >= this (a 2-3c contract is a lottery ticket)
         min_minutes_left: 4
-        max_minutes_left: 8
-        bounce_pct: 0.10
+        max_minutes_left: 10
+        bounce_pct: 0.12             # price must bounce >= this % in window
         bounce_window_s: 60
-        min_bounce_from_low: true
+        min_bounce_from_low: false   # false = the 60s NET move must be >= bounce_pct
         require_price_below_target: true
+        # The dip is held to expiry, so it only pays when the settlement
+        # price is back at the target.  These two guards keep it honest:
+        # only shallow dips qualify, and the bounce has to cover a share
+        # of the hole the price still has to climb out of.
+        max_gap_pct: 0.25            # price may be at most this far from the target
+        min_bounce_vs_gap_ratio: 0.5 # bounce must cover >= this share of the gap
 
       momentum:
         enabled: true
@@ -339,13 +381,16 @@ assets:
         max_minutes_left: 12
         take_profit_cents: 12
         min_ask_cents: 3
+        # Derived default would be 99 - take_profit_cents = 87c; 40c keeps
+        # the scalp at roughly a 1:3 bet (see gold).
+        max_entry_cents: 40
 
       fade:
         enabled: true
         min_minutes_left: 10
-        spike_pct: 0.03
-        extreme_cents: 85
-        cheap_cents: 15
+        spike_pct: 0.05              # price must be this far past the target
+        extreme_cents: 88            # YES >= 88c  (or <= 12c) == overreaction
+        cheap_cents: 12              # buy the cheap side at <= this
         take_profit_cents: 15
         min_ask_cents: 3
 
@@ -364,12 +409,19 @@ assets:
       dip:
         enabled: true
         max_entry_cents: 15
+        min_entry_cents: 5           # ... and >= this (a 2-3c contract is a lottery ticket)
         min_minutes_left: 4
-        max_minutes_left: 8
-        bounce_pct: 0.10
+        max_minutes_left: 10
+        bounce_pct: 0.12             # price must bounce >= this % in window
         bounce_window_s: 60
-        min_bounce_from_low: true
+        min_bounce_from_low: false   # false = the 60s NET move must be >= bounce_pct
         require_price_below_target: true
+        # The dip is held to expiry, so it only pays when the settlement
+        # price is back at the target.  These two guards keep it honest:
+        # only shallow dips qualify, and the bounce has to cover a share
+        # of the hole the price still has to climb out of.
+        max_gap_pct: 0.25            # price may be at most this far from the target
+        min_bounce_vs_gap_ratio: 0.5 # bounce must cover >= this share of the gap
 
       momentum:
         enabled: true
@@ -380,13 +432,16 @@ assets:
         max_minutes_left: 12
         take_profit_cents: 12
         min_ask_cents: 3
+        # Derived default would be 99 - take_profit_cents = 87c; 40c keeps
+        # the scalp at roughly a 1:3 bet (see gold).
+        max_entry_cents: 40
 
       fade:
         enabled: true
         min_minutes_left: 10
-        spike_pct: 0.03
-        extreme_cents: 85
-        cheap_cents: 15
+        spike_pct: 0.05              # price must be this far past the target
+        extreme_cents: 88            # YES >= 88c  (or <= 12c) == overreaction
+        cheap_cents: 12              # buy the cheap side at <= this
         take_profit_cents: 15
         min_ask_cents: 3
 
@@ -408,12 +463,19 @@ assets:
       dip:
         enabled: true
         max_entry_cents: 15
+        min_entry_cents: 5           # ... and >= this (a 2-3c contract is a lottery ticket)
         min_minutes_left: 4
-        max_minutes_left: 8
-        bounce_pct: 0.12
+        max_minutes_left: 10
+        bounce_pct: 0.14             # price must bounce >= this % in window
         bounce_window_s: 60
-        min_bounce_from_low: true
+        min_bounce_from_low: false   # false = the 60s NET move must be >= bounce_pct
         require_price_below_target: true
+        # The dip is held to expiry, so it only pays when the settlement
+        # price is back at the target.  These two guards keep it honest:
+        # only shallow dips qualify, and the bounce has to cover a share
+        # of the hole the price still has to climb out of.
+        max_gap_pct: 0.25            # price may be at most this far from the target
+        min_bounce_vs_gap_ratio: 0.5 # bounce must cover >= this share of the gap
 
       momentum:
         enabled: true
@@ -424,13 +486,17 @@ assets:
         max_minutes_left: 12
         take_profit_cents: 12
         min_ask_cents: 3
+        # Cap the entry price.  Unset it would be derived as
+        # 99 - take_profit_cents = 87c, i.e. risking 65c to make 12c.
+        # 40c keeps the scalp at roughly a 1:3 bet.
+        max_entry_cents: 40
 
       fade:
         enabled: true
         min_minutes_left: 10
-        spike_pct: 0.03
-        extreme_cents: 85
-        cheap_cents: 15
+        spike_pct: 0.05              # price must be this far past the target
+        extreme_cents: 88            # YES >= 88c  (or <= 12c) == overreaction
+        cheap_cents: 12              # buy the cheap side at <= this
         take_profit_cents: 15
         min_ask_cents: 3
 
@@ -449,12 +515,19 @@ assets:
       dip:
         enabled: true
         max_entry_cents: 15
+        min_entry_cents: 5           # ... and >= this (a 2-3c contract is a lottery ticket)
         min_minutes_left: 4
-        max_minutes_left: 8
-        bounce_pct: 0.12
+        max_minutes_left: 10
+        bounce_pct: 0.14             # price must bounce >= this % in window
         bounce_window_s: 60
-        min_bounce_from_low: true
+        min_bounce_from_low: false   # false = the 60s NET move must be >= bounce_pct
         require_price_below_target: true
+        # The dip is held to expiry, so it only pays when the settlement
+        # price is back at the target.  These two guards keep it honest:
+        # only shallow dips qualify, and the bounce has to cover a share
+        # of the hole the price still has to climb out of.
+        max_gap_pct: 0.25            # price may be at most this far from the target
+        min_bounce_vs_gap_ratio: 0.5 # bounce must cover >= this share of the gap
 
       momentum:
         enabled: true
@@ -465,13 +538,17 @@ assets:
         max_minutes_left: 12
         take_profit_cents: 12
         min_ask_cents: 3
+        # Cap the entry price.  Unset it would be derived as
+        # 99 - take_profit_cents = 87c, i.e. risking 65c to make 12c.
+        # 40c keeps the scalp at roughly a 1:3 bet.
+        max_entry_cents: 40
 
       fade:
         enabled: true
         min_minutes_left: 10
-        spike_pct: 0.03
-        extreme_cents: 85
-        cheap_cents: 15
+        spike_pct: 0.05              # price must be this far past the target
+        extreme_cents: 88            # YES >= 88c  (or <= 12c) == overreaction
+        cheap_cents: 12              # buy the cheap side at <= this
         take_profit_cents: 15
         min_ask_cents: 3
 
@@ -490,12 +567,19 @@ assets:
       dip:
         enabled: true
         max_entry_cents: 15
+        min_entry_cents: 5           # ... and >= this (a 2-3c contract is a lottery ticket)
         min_minutes_left: 4
-        max_minutes_left: 8
-        bounce_pct: 0.12
+        max_minutes_left: 10
+        bounce_pct: 0.14             # price must bounce >= this % in window
         bounce_window_s: 60
-        min_bounce_from_low: true
+        min_bounce_from_low: false   # false = the 60s NET move must be >= bounce_pct
         require_price_below_target: true
+        # The dip is held to expiry, so it only pays when the settlement
+        # price is back at the target.  These two guards keep it honest:
+        # only shallow dips qualify, and the bounce has to cover a share
+        # of the hole the price still has to climb out of.
+        max_gap_pct: 0.25            # price may be at most this far from the target
+        min_bounce_vs_gap_ratio: 0.5 # bounce must cover >= this share of the gap
 
       momentum:
         enabled: true
@@ -506,13 +590,17 @@ assets:
         max_minutes_left: 12
         take_profit_cents: 12
         min_ask_cents: 3
+        # Cap the entry price.  Unset it would be derived as
+        # 99 - take_profit_cents = 87c, i.e. risking 65c to make 12c.
+        # 40c keeps the scalp at roughly a 1:3 bet.
+        max_entry_cents: 40
 
       fade:
         enabled: true
         min_minutes_left: 10
-        spike_pct: 0.03
-        extreme_cents: 85
-        cheap_cents: 15
+        spike_pct: 0.05              # price must be this far past the target
+        extreme_cents: 88            # YES >= 88c  (or <= 12c) == overreaction
+        cheap_cents: 12              # buy the cheap side at <= this
         take_profit_cents: 15
         min_ask_cents: 3
 

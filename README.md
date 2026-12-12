@@ -21,9 +21,16 @@ triggers.
 
 | Setup | Condition (all configurable per asset) | Alert |
 |---|---|---|
-| **A - Dip Reversal** | price below the contract target **and** YES ask ≤ 15¢ **and** 4–8 min left **and** price bounced ≥ 0.1 % in the last 60 s | Buy YES, hold to expiry |
-| **B - Momentum Scalp** | underlying moved ≥ X % in 30–60 s **and** the odds moved < Y¢ (i.e. odds lag behind) **and** 5–12 min left | Buy YES/NO in the direction of the move, TP +10–15¢ |
-| **C - Overreaction Fade** | ≥ 10 min left **and** price spiked ≥ 0.03 % past the target **and** YES ≥ 85¢ (or ≤ 15¢) | Buy the cheap side at ≤ 15¢ |
+| **A - Dip Reversal** | price below the contract target **and** YES ask between 5¢ and 15¢ **and** 4–10 min left **and** the price bounced ≥ 0.1 % in the last 60 s **and** the price is within 0.25 % of the target **and** the bounce covers ≥ 50 % of that gap | Buy YES, hold to expiry |
+| **B - Momentum Scalp** | underlying moved ≥ X % in 30–60 s **and** the odds moved < Y¢ (i.e. odds lag behind) **and** 5–12 min left **and** entry ≤ 40¢ | Buy YES/NO in the direction of the move, TP +10–15¢ |
+| **C - Overreaction Fade** | ≥ 10 min left **and** price spiked ≥ 0.05 % past the target **and** YES ≥ 88¢ (or ≤ 12¢) | Buy the cheap side at ≤ 12¢ |
+
+**Why the dip setup is guarded:** it is held to expiry, so it only pays when
+the settlement price is back at the target. A 0.13 % bounce on a 0.5 % hole is
+not a recovery — it fires the alert and then quietly loses. The three guards
+(`min_entry_cents`, `max_gap_pct`, `min_bounce_vs_gap_ratio`) keep the setup
+on shallow dips whose bounce actually closes the gap. All three default to
+`0` (= no limit), so an old config keeps the old behaviour.
 
 Optional **filters** (each on/off; when on, **all** of them must agree):
 
@@ -297,7 +304,10 @@ with the reason
 momentum: YES ask 98c too high for a 12c scalp (need <= 87c)
 ```
 
-Set `momentum.max_entry_cents` explicitly to override the derived cap. As a
+Set `momentum.max_entry_cents` explicitly to override the derived cap. The
+shipped config sets it to **40¢** on every asset, because the derived 87¢
+means risking 65¢ to make 12¢ — a 1:0.2 bet at the very end of its range.
+40¢ keeps the scalp around 1:3. As a
 last line of defence the engine downgrades any alert whose take profit would
 sit above the payout cap to "hold to expiry" instead of sending a dead
 instruction.
@@ -317,9 +327,11 @@ instruction.
 
 Aliases: setups `a/dip`, `b/momentum`, `c/fade`; filters `trend/htf`,
 `correlation/corr`, `dxy/dollar`.
-Settings: `max_entry`, `bounce_pct`, `bounce_window`, `dip_min_minutes`,
-`dip_max_minutes`, `move_pct`, `momentum_window`, `max_odds_move`,
-`momentum_min_minutes`, `momentum_max_minutes`, `tp_cents`, `fade_min_minutes`,
+Settings: `max_entry`, `min_entry`, `bounce_pct`, `bounce_window`,
+`dip_min_minutes`, `dip_max_minutes`, `dip_max_gap`, `dip_bounce_ratio`,
+`move_pct`, `momentum_window`, `max_odds_move`,
+`momentum_min_minutes`, `momentum_max_minutes`, `momentum_max_entry`,
+`tp_cents`, `fade_min_minutes`,
 `fade_extreme`, `fade_cheap`, `fade_spike`, `fade_tp_cents`.
 
 Every change is written to `data/settings.json` (atomic write) and **survives
@@ -341,9 +353,11 @@ assets:
     pyth:
       symbol: "Metal.XAU/USD"       # index feed needs an extra entitlement
     setups:
-      dip:     { enabled: true, max_entry_cents: 15, min_minutes_left: 4, ... }
-      momentum:{ enabled: true, move_pct: 0.15, window_s: 45, ... }
-      fade:    { enabled: true, extreme_cents: 85, cheap_cents: 15, ... }
+      dip:     { enabled: true, max_entry_cents: 15, min_entry_cents: 5,
+                max_gap_pct: 0.25, min_bounce_vs_gap_ratio: 0.5, ... }
+      momentum:{ enabled: true, move_pct: 0.15, window_s: 45,
+                max_entry_cents: 40, ... }
+      fade:    { enabled: true, extreme_cents: 88, cheap_cents: 12, ... }
   silver: ...        # identical knobs, separate numbers
 filters:
   trend: { enabled: false, timeframe: "1h", fast_ema: 12, slow_ema: 26 }
@@ -351,8 +365,9 @@ filters:
   dxy: { enabled: false, symbol: "DX-Y.NYB" }
 ```
 
-`risk.per_asset_cooldown_s` and `risk.max_alerts_per_hour` protect against
-feed glitches; `trading_hours.windows` gates the session (UTC by default).
+`risk.per_asset_cooldown_s` (120 s) and `risk.max_alerts_per_hour` protect
+against feed glitches and keep two setups on the same contract from stacking
+up; `trading_hours.windows` gates the session (UTC by default).
 
 ### Keys that are easy to miss
 

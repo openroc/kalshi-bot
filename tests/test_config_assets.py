@@ -104,3 +104,59 @@ def test_polling_stays_inside_the_read_limit() -> None:
         f"{assets} assets at poll={poll}s / discovery={discovery}s means "
         f"{rate:.2f} requests/s, above the {MAX_REQUESTS_PER_SECOND}/s budget"
     )
+
+
+def test_dip_blocks_carry_the_three_guards() -> None:
+    """
+    Every dip block must set the three entry guards.
+
+    The dip setup is held to expiry, so it only pays when the settlement
+    price is back at the target.  Without these guards the bot alerts on
+    deep holes that a small bounce cannot close.
+    """
+    config = _config()
+    for name in config.asset_names:
+        cfg = config.setup_cfg(name, "dip")
+        for key in ("min_entry_cents", "max_gap_pct", "min_bounce_vs_gap_ratio"):
+            assert key in cfg, f"{name}.dip: no {key}"
+        min_entry = float(cfg["min_entry_cents"])
+        max_entry = float(cfg["max_entry_cents"])
+        assert 0 < min_entry < max_entry, f"{name}.dip: min_entry_cents must sit below max_entry_cents"
+        assert float(cfg["max_gap_pct"]) > 0, f"{name}.dip: max_gap_pct must be positive"
+        assert 0 < float(cfg["min_bounce_vs_gap_ratio"]) <= 1, f"{name}.dip: bad ratio"
+        assert cfg.get("min_bounce_from_low") is False, f"{name}.dip: min_bounce_from_low must be false"
+
+
+def test_momentum_blocks_cap_the_entry_price() -> None:
+    """
+    The scalp must never enter above 40c.
+
+    Without an explicit cap the entry price is derived as
+    99 - take_profit_cents (= 87c), which means risking 65c to make 12c.
+    """
+    config = _config()
+    for name in config.asset_names:
+        cfg = config.setup_cfg(name, "momentum")
+        assert "max_entry_cents" in cfg, f"{name}.momentum: no max_entry_cents"
+        cap = int(cfg["max_entry_cents"])
+        take_profit = int(cfg["take_profit_cents"])
+        assert cap <= 40, f"{name}.momentum: max_entry_cents {cap} is above the 40c cap"
+        # A binary pays at most 100c, so the take profit has to stay reachable.
+        assert cap + take_profit < 100, f"{name}.momentum: take profit is unreachable"
+
+
+def test_fade_blocks_are_tightened() -> None:
+    """The fade must buy a genuinely extreme market, not a near-miss."""
+    config = _config()
+    for name in config.asset_names:
+        cfg = config.setup_cfg(name, "fade")
+        assert int(cfg["extreme_cents"]) == 88, f"{name}.fade: extreme_cents must be 88"
+        assert int(cfg["cheap_cents"]) == 12, f"{name}.fade: cheap_cents must be 12"
+        assert float(cfg["spike_pct"]) == 0.05, f"{name}.fade: spike_pct must be 0.05"
+
+
+def test_asset_cooldown_is_at_least_two_minutes() -> None:
+    """One alert per asset per 120s keeps two setups on one contract apart."""
+    config = _config()
+    cooldown = float(config.get("risk.per_asset_cooldown_s", 30) or 30)
+    assert cooldown >= 120, f"per_asset_cooldown_s is {cooldown}, expected at least 120"
