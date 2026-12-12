@@ -17,9 +17,20 @@ kalshi:
   base_url: "https://external-api.kalshi.com/trade-api/v2"
   ws_url: "wss://external-api-ws.kalshi.com/trade-api/ws/v2"
   # Fallback REST polling is used only if the websocket cannot be opened.
-  poll_interval_s: 3.0
+  # IMPORTANT: the read limit is per host, not per asset.  Every asset
+  # polls its own contract, so the request rate is
+  #     assets / poll_interval_s  +  assets / discovery_interval_s
+  # With the nine assets below (7 crypto + 2 metals) these two values
+  # keep us at ~1.4 requests/second.  Lower them only if you also have
+  # a Kalshi API key in .env -- with a key the websocket streams the
+  # prices and this polling is no longer the bottleneck.
+  poll_interval_s: 8.0
   # How often we re-scan the series for the next contract (rollover).
-  discovery_interval_s: 20.0
+  # A rollover makes every asset re-scan at the same moment, which is
+  # the one place where the read limit can bite; a 30s retry costs
+  # nothing because the dip/momentum setups only fire 4-12 minutes
+  # into a window anyway.
+  discovery_interval_s: 30.0
   # Market data is public: leave false and run fully keyless.
   # If you set an API key, only READ endpoints are ever touched --
   # the client hard-blocks every order/trade/portfolio endpoint.
@@ -181,6 +192,320 @@ assets:
         take_profit_cents: 12
         min_ask_cents: 3
         # max_entry_cents: 87   # derived as 99 - take_profit_cents (see gold)
+
+      fade:
+        enabled: true
+        min_minutes_left: 10
+        spike_pct: 0.03
+        extreme_cents: 85
+        cheap_cents: 15
+        take_profit_cents: 15
+        min_ask_cents: 3
+
+    trading_hours: null
+
+  # -------------------------------------------------------------------
+  # Crypto 15-minute series.
+  #
+  # These are the "<ASSET> price up in next 15 mins?" contracts that
+  # Kalshi lists around the clock.  They keep the bot producing alerts
+  # while a metals series has no listed window (Kalshi does not always
+  # list one for every 15-minute series every day).
+  #
+  # Settlement caveat -- READ THIS BEFORE TRADING THE NUMBERS:
+  #   Kalshi settles the crypto contracts on the CF Benchmarks index
+  #   (a 60-second average), while the bot watches the Pyth spot feed.
+  #   The two are close but not identical: measured basis between the
+  #   Pyth spot and the contract strike was 0.10% - 0.25%.  So the
+  #   "Target Price" of the contract is only an approximation of the
+  #   price the bot sees.  The momentum setup does not use the target at
+  #   all and is therefore the most robust of the three here.
+  #
+  # The crypto Lazer feeds must be subscribed on the "real_time"
+  # channel (the catalogue ships that as min_channel); the code takes
+  # the channel from the catalogue automatically, so nothing extra is
+  # needed here.  Using "fixed_rate@200ms" on these feeds silently
+  # delivers no data at all.
+  # -------------------------------------------------------------------
+
+  btc:
+    enabled: true
+    label: "BTC 15M"
+    kalshi_series: "KXBTC15M"
+    pyth:
+      price_feed_id: "e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43"
+      query: "CRYPTO.BTC/USD"
+      symbol: "CRYPTO.BTC/USD"
+
+    setups:
+      dip:
+        enabled: true
+        max_entry_cents: 15
+        min_minutes_left: 4
+        max_minutes_left: 8
+        bounce_pct: 0.08
+        bounce_window_s: 60
+        min_bounce_from_low: true
+        require_price_below_target: true
+
+      momentum:
+        enabled: true
+        move_pct: 0.12
+        window_s: 45
+        max_odds_move_cents: 3
+        min_minutes_left: 5
+        max_minutes_left: 12
+        take_profit_cents: 12
+        min_ask_cents: 3
+
+      fade:
+        enabled: true
+        min_minutes_left: 10
+        spike_pct: 0.03
+        extreme_cents: 85
+        cheap_cents: 15
+        take_profit_cents: 15
+        min_ask_cents: 3
+
+    trading_hours: null
+
+  eth:
+    enabled: true
+    label: "ETH 15M"
+    kalshi_series: "KXETH15M"
+    pyth:
+      price_feed_id: "ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace"
+      query: "CRYPTO.ETH/USD"
+      symbol: "CRYPTO.ETH/USD"
+
+    setups:
+      dip:
+        enabled: true
+        max_entry_cents: 15
+        min_minutes_left: 4
+        max_minutes_left: 8
+        bounce_pct: 0.08
+        bounce_window_s: 60
+        min_bounce_from_low: true
+        require_price_below_target: true
+
+      momentum:
+        enabled: true
+        move_pct: 0.12
+        window_s: 45
+        max_odds_move_cents: 3
+        min_minutes_left: 5
+        max_minutes_left: 12
+        take_profit_cents: 12
+        min_ask_cents: 3
+
+      fade:
+        enabled: true
+        min_minutes_left: 10
+        spike_pct: 0.03
+        extreme_cents: 85
+        cheap_cents: 15
+        take_profit_cents: 15
+        min_ask_cents: 3
+
+    trading_hours: null
+
+  xrp:
+    enabled: true
+    label: "XRP 15M"
+    kalshi_series: "KXXRP15M"
+    pyth:
+      price_feed_id: "ec5d399846a9209f3fe5881d70aae9268c94339ff9817e8d18ff19fa05eea1c8"
+      query: "CRYPTO.XRP/USD"
+      symbol: "CRYPTO.XRP/USD"
+
+    setups:
+      dip:
+        enabled: true
+        max_entry_cents: 15
+        min_minutes_left: 4
+        max_minutes_left: 8
+        bounce_pct: 0.10
+        bounce_window_s: 60
+        min_bounce_from_low: true
+        require_price_below_target: true
+
+      momentum:
+        enabled: true
+        move_pct: 0.15
+        window_s: 45
+        max_odds_move_cents: 3
+        min_minutes_left: 5
+        max_minutes_left: 12
+        take_profit_cents: 12
+        min_ask_cents: 3
+
+      fade:
+        enabled: true
+        min_minutes_left: 10
+        spike_pct: 0.03
+        extreme_cents: 85
+        cheap_cents: 15
+        take_profit_cents: 15
+        min_ask_cents: 3
+
+    trading_hours: null
+
+  sol:
+    enabled: true
+    label: "SOL 15M"
+    kalshi_series: "KXSOL15M"
+    pyth:
+      price_feed_id: "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d"
+      query: "CRYPTO.SOL/USD"
+      symbol: "CRYPTO.SOL/USD"
+
+    setups:
+      dip:
+        enabled: true
+        max_entry_cents: 15
+        min_minutes_left: 4
+        max_minutes_left: 8
+        bounce_pct: 0.10
+        bounce_window_s: 60
+        min_bounce_from_low: true
+        require_price_below_target: true
+
+      momentum:
+        enabled: true
+        move_pct: 0.15
+        window_s: 45
+        max_odds_move_cents: 3
+        min_minutes_left: 5
+        max_minutes_left: 12
+        take_profit_cents: 12
+        min_ask_cents: 3
+
+      fade:
+        enabled: true
+        min_minutes_left: 10
+        spike_pct: 0.03
+        extreme_cents: 85
+        cheap_cents: 15
+        take_profit_cents: 15
+        min_ask_cents: 3
+
+    trading_hours: null
+
+  # The three small-cap coins below move in bigger percentage jumps and
+  # trade thinner, so their thresholds are stricter than BTC/ETH: a
+  # smaller move is treated as noise.
+  doge:
+    enabled: true
+    label: "DOGE 15M"
+    kalshi_series: "KXDOGE15M"
+    pyth:
+      price_feed_id: "dcef50dd0a4cd2dcc17e45df1676dcb336a11a61c69df7a0299b0150c672d25c"
+      query: "CRYPTO.DOGE/USD"
+      symbol: "CRYPTO.DOGE/USD"
+
+    setups:
+      dip:
+        enabled: true
+        max_entry_cents: 15
+        min_minutes_left: 4
+        max_minutes_left: 8
+        bounce_pct: 0.12
+        bounce_window_s: 60
+        min_bounce_from_low: true
+        require_price_below_target: true
+
+      momentum:
+        enabled: true
+        move_pct: 0.18
+        window_s: 45
+        max_odds_move_cents: 3
+        min_minutes_left: 5
+        max_minutes_left: 12
+        take_profit_cents: 12
+        min_ask_cents: 3
+
+      fade:
+        enabled: true
+        min_minutes_left: 10
+        spike_pct: 0.03
+        extreme_cents: 85
+        cheap_cents: 15
+        take_profit_cents: 15
+        min_ask_cents: 3
+
+    trading_hours: null
+
+  bnb:
+    enabled: true
+    label: "BNB 15M"
+    kalshi_series: "KXBNB15M"
+    pyth:
+      price_feed_id: "2f95862b045670cd22bee3114c39763a4a08beeb663b145d283c31d7d1101c4f"
+      query: "CRYPTO.BNB/USD"
+      symbol: "CRYPTO.BNB/USD"
+
+    setups:
+      dip:
+        enabled: true
+        max_entry_cents: 15
+        min_minutes_left: 4
+        max_minutes_left: 8
+        bounce_pct: 0.12
+        bounce_window_s: 60
+        min_bounce_from_low: true
+        require_price_below_target: true
+
+      momentum:
+        enabled: true
+        move_pct: 0.18
+        window_s: 45
+        max_odds_move_cents: 3
+        min_minutes_left: 5
+        max_minutes_left: 12
+        take_profit_cents: 12
+        min_ask_cents: 3
+
+      fade:
+        enabled: true
+        min_minutes_left: 10
+        spike_pct: 0.03
+        extreme_cents: 85
+        cheap_cents: 15
+        take_profit_cents: 15
+        min_ask_cents: 3
+
+    trading_hours: null
+
+  hype:
+    enabled: true
+    label: "HYPE 15M"
+    kalshi_series: "KXHYPE15M"
+    pyth:
+      price_feed_id: "4279e31cc369bbcc2faf022b382b080e32a8e689ff20fbc530d2a603eb6cd98b"
+      query: "CRYPTO.HYPE/USD"
+      symbol: "CRYPTO.HYPE/USD"
+
+    setups:
+      dip:
+        enabled: true
+        max_entry_cents: 15
+        min_minutes_left: 4
+        max_minutes_left: 8
+        bounce_pct: 0.12
+        bounce_window_s: 60
+        min_bounce_from_low: true
+        require_price_below_target: true
+
+      momentum:
+        enabled: true
+        move_pct: 0.18
+        window_s: 45
+        max_odds_move_cents: 3
+        min_minutes_left: 5
+        max_minutes_left: 12
+        take_profit_cents: 12
+        min_ask_cents: 3
 
       fade:
         enabled: true

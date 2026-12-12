@@ -693,9 +693,11 @@ class KalshiStream:
                 # polling to do the work (it works keyless).
                 if not self._no_key_warned:
                     self._no_key_warned = True
+                    poll_s = float(self.client.cfg.get("poll_interval_s", 3) or 3)
                     log.warning(
                         "Kalshi websocket needs API key headers (KALSHI_API_KEY_ID + KALSHI_PRIVATE_KEY); "
-                        "continuing with REST polling (3s). This is optional - the key only buys faster updates."
+                        "continuing with REST polling (%.0fs). This is optional - the key only buys faster updates.",
+                        poll_s,
                     )
                 if not self.client.signer and not self.client.bearer:
                     return

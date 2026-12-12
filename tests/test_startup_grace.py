@@ -138,6 +138,60 @@ def test_a_hard_error_is_reported_immediately(tmp_path, config):
     assert any("Not entitled: feed 3153" in m for m in tg.messages)
 
 
+def test_a_transient_error_keeps_the_startup_grace(tmp_path, config):
+    """
+    A rate limited websocket is not a broken feed.
+
+    When several feeds connect at the same time the Pyth endpoint
+    answers 429 and the feed is back a few seconds later.  That must
+    not produce a health alert about a feed that is already working.
+    """
+    engine, tg = _engine(tmp_path, config)
+    engine.feeds = {
+        "gold": FakeFeed(
+            age=None,
+            last_error="server rejected WebSocket connection: HTTP 429",
+            uptime=5.0,
+        ),
+    }
+
+    asyncio.run(engine.check_health(2_000.0))
+
+    assert not tg.messages, "a transient transport error must not raise a health alert"
+
+
+def test_a_transient_error_is_reported_after_the_grace(tmp_path, config):
+    """When the grace period is over the reason has to be visible."""
+    engine, tg = _engine(tmp_path, config)
+    engine.feeds = {
+        "gold": FakeFeed(
+            age=None,
+            last_error="server rejected WebSocket connection: HTTP 429",
+            uptime=90.0,
+        ),
+    }
+
+    asyncio.run(engine.check_health(2_000.0))
+
+    assert any("HTTP 429" in m for m in tg.messages)
+
+
+def test_a_missing_api_key_is_reported_immediately(tmp_path, config):
+    """No key at all is a permanent problem, not a hiccup."""
+    engine, tg = _engine(tmp_path, config)
+    engine.feeds = {
+        "gold": FakeFeed(
+            age=None,
+            last_error="no PYTH_API_KEY configured (free key at https://app.pyth.com)",
+            uptime=3.0,
+        ),
+    }
+
+    asyncio.run(engine.check_health(2_000.0))
+
+    assert any("PYTH_API_KEY" in m for m in tg.messages)
+
+
 def test_a_stale_live_price_is_reported(tmp_path, config):
     """A feed that stops streaming is still a problem."""
     engine, tg = _engine(tmp_path, config)

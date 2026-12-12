@@ -368,12 +368,44 @@ feed glitches; `trading_hours.windows` gates the session (UTC by default).
 | `logging.alerts_csv` / `logging.record_file` / `logging.record_while_live` | Journal path, recorder path, and whether the raw feed is recorded while live. |
 | `telegram.allowed_chat_ids_env` | Name of the env var holding the allowed chat id(s). |
 
-### Adding another 15-minute series (BTC, SPX, WTI, …)
+### Adding another 15-minute series (SPX, WTI, copper, …)
 
-**Config only – no code change.** Copy the `gold` block, change the series
-ticker and the Pyth symbol. The other Kalshi 15-minute series are
-`KXWTI15M`, `KXNATGAS15M`, `KXCOPPER15M`, `KXPLATINUM15M`, `KXPALLADIUM15M`,
-`KXBRENT15M`.
+**Config only – no code change.** Copy an existing asset block, change the
+series ticker and the Pyth symbol.
+
+**Which 15-minute series actually exist?** A sweep of the whole Kalshi series
+catalogue (December 2026) found 54 series with `frequency=fifteen_min`, but
+Kalshi does **not** list a window for every one of them at every time. On a
+typical day the ones that had a live contract were:
+
+| Series | Underlying | Pyth spot feed | Note |
+|---|---|---|---|
+| `KXBTC15M` | Bitcoin | `CRYPTO.BTC/USD` | deepest book |
+| `KXETH15M` | Ether | `CRYPTO.ETH/USD` | |
+| `KXXRP15M` | XRP | `CRYPTO.XRP/USD` | |
+| `KXSOL15M` | Solana | `CRYPTO.SOL/USD` | |
+| `KXDOGE15M` | Dogecoin | `CRYPTO.DOGE/USD` | thin book |
+| `KXBNB15M` | BNB | `CRYPTO.BNB/USD` | thin book |
+| `KXHYPE15M` | Hyperliquid | `CRYPTO.HYPE/USD` | thin book |
+| `KXWTI15M`, `KXBRENT15M`, `KXNATGAS15M` | oil, gas | – | Pyth feed gated or inactive |
+| `KXGOLD15M`, `KXSILVER15M` | gold, silver | `Metal.XAU/USD`, `Metal.XAG/USD` | metal *index* feeds need the paid `pyth-indices` entitlement |
+
+The seven crypto series are already wired up in `config.yaml` as `btc`, `eth`,
+`xrp`, `sol`, `doge`, `bnb` and `hype`. They are the standby coverage for the
+days on which a metals series has no listed window at all.
+
+Two things that cost real debugging time:
+
+1. **The crypto feeds need the `real_time` Lazer channel.** The Pyth
+   catalogue ships it as `min_channel` and the code uses it automatically.
+   Subscribing to a crypto feed on `fixed_rate@200ms` is silently accepted
+   and silently delivers nothing – the feed just looks "stale".
+2. **The crypto contracts settle on CF Benchmarks, not on Pyth.** The rules
+   read *"the simple average of the sixty seconds of CF Benchmarks' BRTI …
+   "*, while the bot watches the Pyth spot feed. The contract's *Target
+   Price* and the bot's price therefore differ by roughly 0.1 % – 0.25 %.
+   The momentum setup never uses the target price and is the most robust of
+   the three setups on these markets.
 
 ```yaml
   bitcoin:
@@ -381,7 +413,7 @@ ticker and the Pyth symbol. The other Kalshi 15-minute series are
     label: "BITCOIN 15M"
     kalshi_series: "KXBTC15M"
     pyth:
-      symbol: "Crypto.BTC/USD"
+      symbol: "CRYPTO.BTC/USD"
     setups: { ...same shape... }
 ```
 

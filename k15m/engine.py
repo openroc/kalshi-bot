@@ -48,6 +48,28 @@ SETUP_LABELS = {
     "fade": "Setup C - Overreaction Fade",
 }
 
+# Feed errors that will NOT fix themselves: a missing API key or a feed
+# the key is not entitled to.  Everything else (a websocket that was
+# rate limited while nine feeds connect at once, a timeout, a dropped
+# connection) is transient and clears within seconds - those must not
+# break the startup grace period, otherwise every restart produces a
+# health alert about a feed that is already back up.
+PERMANENT_FEED_ERRORS = (
+    "api key",
+    "api_key",
+    "not entitled",
+    "entitlement",
+    "subscription rejected",
+)
+
+
+def is_permanent_feed_error(reason: Optional[str]) -> bool:
+    """True when the reason will not fix itself."""
+    if not reason:
+        return False
+    lowered = str(reason).lower()
+    return any(marker in lowered for marker in PERMANENT_FEED_ERRORS)
+
 # parameter name -> friendly alias (reverse of settings_store.SETTING_ALIASES)
 _PARAM_TO_ALIAS: Dict[Tuple[str, str], str] = {
     (setup, param): alias for alias, (setup, param) in SETTING_ALIASES.items()
@@ -414,8 +436,10 @@ class Engine:
                     # No live tick yet.  Right after a restart the websocket
                     # still has to connect, so stay quiet for a moment -
                     # unless there is a hard error (missing key, denied
-                    # entitlement) that will not fix itself.
-                    if uptime < startup_grace and not reason:
+                    # entitlement) that will not fix itself.  A transient
+                    # error (rate limited websocket, timeout) keeps the
+                    # grace period: it is usually over before it expires.
+                    if uptime < startup_grace and not is_permanent_feed_error(reason):
                         problem = None
                     elif uptime >= startup_grace:
                         problem = f"no price data received yet (started {int(uptime)}s ago)"
