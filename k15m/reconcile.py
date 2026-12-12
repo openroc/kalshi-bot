@@ -239,6 +239,12 @@ def summarize(comparisons: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     journal_total = _total(
         [c for c in comparisons if c["booked_pnl_cents"] is not None], "booked_pnl_cents"
     )
+    # A contract that Kalshi has not finalized yet cannot be judged.  It is
+    # not an error - running the tool again later resolves it.
+    pending = [
+        c for c in comparisons
+        if not c["official_side"] and not c["error"] and c["outcome"] in ("win", "loss")
+    ]
 
     return {
         "settled_checked": len(settled),
@@ -254,6 +260,8 @@ def summarize(comparisons: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "tp_held_pnl_cents": tp_held,
         "tp_saved_cents": tp_booked - tp_held,
         "journal_total_pnl_cents": journal_total,
+        "pending": len(pending),
+        "pending_pnl_cents": _total(pending, "booked_pnl_cents"),
         "unresolved": len([c for c in comparisons if not c["official_side"] and not c["error"]]),
         "errors": len([c for c in comparisons if c["error"]]),
     }
@@ -339,6 +347,14 @@ def format_summary(summary: Dict[str, Any]) -> List[str]:
         lines.append(f"  the take-profit rule saved      : {_cents(summary['tp_saved_cents'])}")
     lines.append("")
     lines.append(f"journal total P/L (settled + tp)  : {_cents(summary['journal_total_pnl_cents'])}")
+    if summary["pending"]:
+        lines.append("")
+        lines.append(
+            f"not finalized by Kalshi yet     : {summary['pending']}"
+            f" ({_cents(summary['pending_pnl_cents'])}) - run the tool again later"
+        )
+    if summary["errors"]:
+        lines.append(f"lookup errors                   : {summary['errors']}")
     lines.append("")
     lines.append("'BOT' is the side the journal says won, 'KALSHI' the official result.")
     lines.append("A MISMATCH means the bot's own price reading disagreed with the")

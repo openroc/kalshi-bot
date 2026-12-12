@@ -214,7 +214,26 @@ def test_format_reconciliation_shows_the_mismatch():
     assert "KXTEST-1" in text and "KXTEST-2" in text
 
 
-def test_format_summary_reports_both_pnl_numbers():
+def test_a_contract_that_is_not_finalized_yet_is_pending_not_wrong():
+    # Kalshi has not published the result yet: the row cannot be judged, it
+    # is not a mismatch and not a lookup error.
+    row = compare_row(
+        _row(direction="YES", outcome="loss", entry_ask_cents=11, pnl_cents=-11,
+             ticker="KXTEST-4", asset="sol", setup="fade"),
+        {"status": "closed"},
+    )
+    assert row["match"] is None
+    assert row["official_side"] == ""
+    summary = summarize([row])
+    assert summary["pending"] == 1
+    assert summary["pending_pnl_cents"] == -11
+    assert summary["disagree"] == 0
+    assert summary["errors"] == 0
+    # It still counts in the journal total.
+    assert summary["journal_total_pnl_cents"] == -11
+
+
+def test_format_summary_reports_the_two_pnl_numbers():
     text = "\n".join(format_summary(summarize(_two_comparisons())))
     assert "settled P/L (booked)" in text
     assert "settled P/L (official)" in text
