@@ -73,6 +73,29 @@ class Logbook:
         except OSError:
             return
 
+    @staticmethod
+    def _row_key(ticker: str, ts: str, setup: str) -> str:
+        return f"{ticker}|{ts}|{setup}"
+
+    def _index_matches(self, rows: List[List[str]], row_number: int, key: str) -> bool:
+        """
+        Is the cached row number still the row of that alert?
+
+        The journal can be archived (rotated) while the bot is running: the
+        old rows move into an archive file and the live journal starts over.
+        The in-memory index then points at rows that no longer exist - or at
+        rows that belong to *other* alerts.  Updating the wrong row would
+        corrupt another alert's outcome, so the identity of the row is
+        checked before anything is written.
+        """
+        if row_number - 1 < 0 or row_number - 1 >= len(rows):
+            return False
+        row = rows[row_number - 1]
+        if len(row) < 5:
+            return False
+        ticker, ts, setup = row[4], row[0], row[3]
+        return self._row_key(ticker, ts, setup) == key
+
     # ------------------------------------------------------------- write
     def add_alert(self, alert: Dict[str, Any]) -> None:
         row = {key: alert.get(key, "") for key in HEADERS}
@@ -81,13 +104,19 @@ class Logbook:
             with self.path.open("a", newline="", encoding="utf-8") as fh:
                 writer = csv.DictWriter(fh, fieldnames=HEADERS)
                 writer.writerow(row)
-            key = f"{alert.get('ticker','')}|{alert.get('alert_ts','')}|{alert.get('setup','')}"
+            key = self._row_key(
+                str(alert.get("ticker", "")), str(alert.get("alert_ts", "")),
+                str(alert.get("setup", "")),
+            )
             # Row number of the row we just wrote.
             self._row_index[key] = self._last_row_number()
 
     def update_alert(self, alert: Dict[str, Any], updates: Dict[str, Any]) -> None:
         """Update fields of an existing row (TP hit, settlement, outcome...)."""
-        key = f"{alert.get('ticker','')}|{alert.get('alert_ts','')}|{alert.get('setup','')}"
+        key = self._row_key(
+            str(alert.get("ticker", "")), str(alert.get("alert_ts", "")),
+            str(alert.get("setup", "")),
+        )
         with self._lock:
             row_number = self._row_index.get(key)
             if row_number is None:
@@ -97,8 +126,15 @@ class Logbook:
                     rows = list(csv.reader(fh))
             except OSError:
                 return
-            if row_number - 1 >= len(rows):
-                return
+            if not self._index_matches(rows, row_number, key):
+                # The journal was rotated (archived) under us - rebuild the
+                # index from the file and try once more.  Without this the
+                # cached row number could point at a different alert.
+                self._row_index.clear()
+                self._load_index()
+                row_number = self._row_index.get(key)
+                if row_number is None or not self._index_matches(rows, row_number, key):
+                    return
             header = rows[0]
             row = rows[row_number - 1]
             for name, value in updates.items():

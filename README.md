@@ -606,6 +606,38 @@ SSL_CERT_FILE=/etc/ssl/cert.pem
 Without it every HTTPS call fails with a certificate error - the client now
 reports that as a TLS problem instead of blaming the network.
 
+### 7.4 Splitting the journal into eras (archiving)
+
+When the rules change - a new take profit, new filters, new assets - the P/L
+of the alerts from *before* the change is not comparable with the P/L after
+it. (The five old dip alerts had no take profit at all, so their -47¢ says
+nothing about the new 5¢ rule.) The journal format never changes, so the two
+eras are kept apart in **files**:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\archive_journal.py --before 2026-12-12T17:50
+```
+
+* the rows before the cut-off move to `logs/archive/alerts-legacy-through-<stamp>.csv`
+  - the same 21 columns, so every read-only tool can read it;
+* the live journal keeps the new era and the bot appends to it from then on;
+* a `.meta.txt` sidecar records the cut-off, the row counts and the P/L of
+  the archived era.
+
+Safety: the archive is written **first**, the live journal is replaced
+atomically, and the archive is aborted if the journal changed in the
+meantime. Alerts that are still open stay in the live journal (the running
+bot owns their state) unless `--keep-open` is asked for. `--dry-run` shows
+what would happen. Local files only - no network, no trading.
+
+Read both eras together (they are merged by alert time and the source is
+shown per row):
+
+```powershell
+.\.venv\Scripts\python.exe scripts\report_pnl.py logs\archive\alerts-legacy-through-20261212-1750.csv,logs\alerts.csv
+.\.venv\Scripts\python.exe -m k15m.main --mode report --since 2026-12-12T17:50
+```
+
 ---
 
 ## 8. Run it 24/7 on a VPS
@@ -766,6 +798,7 @@ k15m/
   report.py         read-only P/L report over the journal
   reconcile.py      read-only comparison against Kalshi's official results
   tune_dip_tp.py    read-only counterfactual for the dip take profit
+  archive.py        splits the journal into eras (old rows -> archive file)
   bootstrap.py      environment bootstrap (SSL_CERT_FILE before aiohttp)
   main.py           CLI (live / paper / replay / demo / probe)
 scripts/
@@ -774,6 +807,7 @@ scripts/
   report_pnl.py     P/L report for any journal CSV
   reconcile_settlements.py  journal vs. Kalshi's official results
   tune_dip_tp.py    re-tune the dip take profit from the journal
+  archive_journal.py  split the journal into eras (old rows -> archive)
 deploy/
   setup_ubuntu.sh   one-shot Ubuntu VPS setup
   k15m.service      systemd unit

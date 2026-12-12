@@ -513,7 +513,7 @@ def run_report(args: argparse.Namespace) -> int:
     so it can be run while the bot is running - the bot keeps writing the
     journal and the report reads whatever is in there at that moment.
     """
-    from .report import build_json, build_report, read_rows
+    from .report import build_json, build_report, filter_rows, read_journals
 
     path = args.logbook
     if not path:
@@ -526,7 +526,11 @@ def run_report(args: argparse.Namespace) -> int:
         else:
             path = "logs/alerts.csv"
 
-    rows = read_rows(path)
+    # Several journals can be given ("a.csv,b.csv") - e.g. an archived era
+    # next to the live journal.  They are merged by alert time.
+    paths = [part.strip() for part in str(path).split(",") if part.strip()]
+    rows = read_journals(paths)
+    rows = filter_rows(rows, since=args.since, until=args.until)
     if args.json:
         print(build_json(rows, limit=args.limit))
     else:
@@ -547,7 +551,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", default="config.yaml", help="path to config.yaml")
     parser.add_argument("--settings", default="data/settings.json", help="path to the runtime settings file")
     parser.add_argument("--logbook", default=None,
-                        help="path of the CSV alert journal (default: logging.alerts_csv from config.yaml)")
+                        help="path of the CSV alert journal (default: logging.alerts_csv "
+                             "from config.yaml). Several journals: 'a.csv,b.csv' - they are "
+                             "merged by alert time and the source is shown per row.")
     parser.add_argument("--replay", default=None, help="session file to replay (or to write in demo mode)")
     parser.add_argument("--record", default=None, help="write the raw feed to this JSONL file while running")
     parser.add_argument("--data-dir", default="data", help="folder for price history and settings")
@@ -555,6 +561,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--windows", type=int, default=3, help="number of windows in demo mode")
     parser.add_argument("--limit", type=int, default=None,
                         help="report mode: only show the last N alerts in the detail table")
+    parser.add_argument("--since", default=None,
+                        help="report mode: only alerts at or after this timestamp "
+                             "(ISO like 2026-12-12T17:50 or epoch seconds)")
+    parser.add_argument("--until", default=None,
+                        help="report mode: only alerts at or before this timestamp")
     parser.add_argument("--json", action="store_true", help="report mode: print JSON instead of text")
     parser.add_argument("--no-caveats", action="store_true", help="report mode: omit the caveat block")
     parser.add_argument("--log-level", default="INFO")

@@ -38,9 +38,14 @@ import csv
 import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 # ---------------------------------------------------------------- reading
+
+#: Column that carries the source journal of a row (added when several
+#: journals are read at once, e.g. an archive next to the live journal).
+SOURCE_KEY = "_journal"
+
 
 def read_rows(path: str | Path) -> List[Dict[str, str]]:
     """
@@ -59,6 +64,71 @@ def read_rows(path: str | Path) -> List[Dict[str, str]]:
     except OSError:
         return []
     return [dict(row) for row in rows]
+
+
+def read_journals(paths: Sequence[str | Path]) -> List[Dict[str, str]]:
+    """
+    Read several journals at once and merge them by alert time.
+
+    Used to show an archived era and the live journal side by side; every
+    row remembers which file it came from (``_journal``).
+    """
+    merged: List[Dict[str, str]] = []
+    for path in paths:
+        label = Path(path).name
+        for row in read_rows(path):
+            row[SOURCE_KEY] = label
+            merged.append(row)
+    merged.sort(key=lambda row: str(row.get("alert_ts", "")))
+    return merged
+
+
+def parse_ts(value: Any) -> Optional[float]:
+    """Epoch seconds or an ISO timestamp -> epoch seconds."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    from datetime import datetime
+
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S",
+                "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text, fmt).timestamp()
+        except ValueError:
+            continue
+        except (OSError, OverflowError):
+            # Windows cannot turn pre-1970 dates into a timestamp.
+            return None
+    return None
+
+
+def filter_rows(
+    rows: List[Dict[str, str]],
+    since: Optional[str] = None,
+    until: Optional[str] = None,
+) -> List[Dict[str, str]]:
+    """Keep the alerts of a time window (both ends inclusive)."""
+    start = parse_ts(since) if since else None
+    end = parse_ts(until) if until else None
+    if start is None and end is None:
+        return rows
+    kept: List[Dict[str, str]] = []
+    for row in rows:
+        ts = parse_ts(row.get("alert_ts"))
+        if ts is None:
+            ts = parse_ts(row.get("alert_ts_iso"))
+        if ts is None:
+            continue
+        if start is not None and ts < start:
+            continue
+        if end is not None and ts > end:
+            continue
+        kept.append(row)
+    return kept
 
 
 def _to_float(value: Any) -> Optional[float]:
@@ -103,6 +173,7 @@ def summarize(rows: List[Dict[str, str]]) -> Dict[str, Any]:
     by_setup: Dict[str, Dict[str, Any]] = {}
     by_asset: Dict[str, Dict[str, Any]] = {}
     by_direction: Dict[str, Dict[str, Any]] = {}
+    by_journal: Dict[str, Dict[str, Any]] = {}
 
     for row in rows:
         outcome = outcome_of(row)
@@ -125,6 +196,16 @@ def summarize(rows: List[Dict[str, str]]) -> Dict[str, Any]:
                 entry["closed"] += 1
                 entry["pnl_cents"] += pnl
 
+        # Only when more than one journal was read (e.g. an archive next to
+        # the live journal) - that is what makes the eras visible.
+        journal = str(row.get(SOURCE_KEY, "") or "")
+        if journal:
+            entry = by_journal.setdefault(journal, {"alerts": 0, "closed": 0, "pnl_cents": 0.0})
+            entry["alerts"] += 1
+            if closed and pnl is not None:
+                entry["closed"] += 1
+                entry["pnl_cents"] += pnl
+
     def _avg(values: List[float]) -> Optional[float]:
         return sum(values) / len(values) if values else None
 
@@ -142,6 +223,7 @@ def summarize(rows: List[Dict[str, str]]) -> Dict[str, Any]:
         "by_setup": by_setup,
         "by_asset": by_asset,
         "by_direction": by_direction,
+        "by_journal": by_journal if len(by_journal) > 1 else {},
     }
 
 
@@ -158,23 +240,32 @@ def _cents(value: Optional[float], signed: bool = True) -> str:
 def format_detail(rows: List[Dict[str, str]], limit: Optional[int] = None) -> List[str]:
     """One line per alert, oldest first."""
     shown = rows[-limit:] if limit else rows
-    lines = [
-        f"{'TIME':19} {'ASSET/SETUP':16} {'DIR':3} {'ENTRY':>5} {'TP':>5} "
-        f"{'OUTCOME':8} {'PNL':>7}  TICKER",
-    ]
+    # The source column only shows up when more than one journal was read -
+    # that is the case where an archived era and the live journal are mixed.
+    sources = {str(row.get(SOURCE_KEY, "") or "") for row in shown}
+    show_source = len(sources) > 1
+    header = f"{'TIME':19} {'ASSET/SETUP':16} {'DIR':3} {'ENTRY':>5} {'TP':>5} " \
+             f"{'OUTCOME':8} {'PNL':>7}"
+    if show_source:
+        header += f"  {'JOURNAL':28}"
+    header += "  TICKER"
+    lines = [header]
     for row in shown:
         outcome = outcome_of(row)
         pnl = _to_float(row.get("pnl_cents")) if _is_closed(outcome) else None
-        lines.append(
+        line = (
             f"{str(row.get('alert_ts_iso', ''))[:19]:19} "
             f"{str(row.get('asset', '?')) + '/' + str(row.get('setup', '?')):16} "
             f"{str(row.get('direction', '?')):3} "
             f"{_cents(_to_float(row.get('entry_ask_cents')), signed=False):>5} "
             f"{_cents(_to_float(row.get('tp_target_cents')), signed=False):>5} "
             f"{outcome:8} "
-            f"{_cents(pnl):>7}  "
-            f"{str(row.get('ticker', ''))}"
+            f"{_cents(pnl):>7}"
         )
+        if show_source:
+            line += f"  {str(row.get(SOURCE_KEY, '') or ''):28}"
+        line += f"  {str(row.get('ticker', ''))}"
+        lines.append(line)
     return lines
 
 
@@ -212,6 +303,7 @@ def format_summary(summary: Dict[str, Any]) -> List[str]:
     _group("setup", summary["by_setup"])
     _group("asset", summary["by_asset"])
     _group("direction", summary["by_direction"])
+    _group("journal", summary.get("by_journal") or {})
     return lines
 
 
@@ -320,14 +412,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Read-only P/L report over the alert journal (no network, no trading).")
     parser.add_argument("logbook", nargs="?", default="logs/alerts.csv",
-                        help="path of the CSV alert journal (default: logs/alerts.csv)")
+                        help="path of the CSV alert journal (default: logs/alerts.csv). "
+                             "Several journals: 'a.csv,b.csv' - they are merged by "
+                             "alert time and the source is shown per row.")
     parser.add_argument("--limit", type=int, default=None,
                         help="only show the last N alerts in the detail table")
+    parser.add_argument("--since", default=None,
+                        help="only alerts at or after this timestamp (ISO or epoch)")
+    parser.add_argument("--until", default=None,
+                        help="only alerts at or before this timestamp (ISO or epoch)")
     parser.add_argument("--json", action="store_true", help="print JSON instead of text")
     parser.add_argument("--no-caveats", action="store_true", help="omit the caveat block")
     args = parser.parse_args(argv)
 
-    rows = read_rows(args.logbook)
+    paths = [part.strip() for part in str(args.logbook).split(",") if part.strip()]
+    rows = read_journals(paths or ["logs/alerts.csv"])
+    rows = filter_rows(rows, since=args.since, until=args.until)
     if args.json:
         print(build_json(rows, limit=args.limit))
     else:
