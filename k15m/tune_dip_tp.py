@@ -173,7 +173,17 @@ async def run(args: argparse.Namespace) -> int:
         print("no dip alerts in the journal - nothing to tune")
         return 0
 
-    cfg = {"base_url": args.base_url}
+    # The proxy may live in config.yaml (kalshi.proxy) or in the environment
+    # (KALSHI_PROXY / HTTPS_PROXY) - the client checks both, so pass the
+    # configured one through.
+    proxy = ""
+    config_path = Path(args.config)
+    if config_path.exists():
+        try:
+            proxy = str(_yaml_get(config_path, "kalshi.proxy") or "")
+        except Exception:  # noqa: BLE001 - a broken config must not kill the tool
+            proxy = ""
+    cfg = {"base_url": args.base_url, "proxy": proxy}
     trades: List[Tuple[Dict[str, str], Dict[str, Optional[int]]]] = []
     async with _session() as session:
         client = KalshiClient(cfg, session)
@@ -215,6 +225,19 @@ def _fmt(value: Optional[int]) -> str:
     return "-" if value is None else f"{value}c"
 
 
+def _yaml_get(path: Path, dotted: str) -> Any:
+    """Read a dotted key from the config file (without the full Config)."""
+    import yaml
+
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    node: Any = raw
+    for part in dotted.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return None
+        node = node[part]
+    return node
+
+
 def _parse_iso_ts(value: str) -> float:
     """ISO-8601 timestamp -> epoch seconds (UTC)."""
     from datetime import datetime, timezone
@@ -251,6 +274,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--logbook", default="logs/alerts.csv", help="alert journal to read")
     parser.add_argument("--env", default=".env", help="env file with KALSHI_PROXY etc.")
+    parser.add_argument(
+        "--config",
+        default="config.yaml",
+        help="config file to read kalshi.proxy from (optional)",
+    )
     parser.add_argument(
         "--base-url",
         default=os.getenv("KALSHI_BASE_URL", "https://external-api.kalshi.com/trade-api/v2"),
