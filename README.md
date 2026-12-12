@@ -493,6 +493,35 @@ of the underlying price at the close, not Kalshi's official settlement. On the
 crypto series Kalshi settles against the CF Benchmarks 60 second average while
 the bot watches the Pyth spot, so thin rows can disagree with the real result.
 
+### 7.2 Checking the journal against Kalshi's official results (read-only)
+
+The report above trusts the journal. The reconciliation tool does not: it
+asks Kalshi what the official result of every settled contract was and
+compares it with what the bot booked.
+
+```powershell
+.\.venv\Scripts\python.exe -m k15m.reconcile
+.\.venv\Scripts\python.exe -m k15m.reconcile --include-tp
+.\.venv\Scripts\python.exe -m k15m.reconcile --json
+```
+
+It is read-only by construction: one `GET /markets/{ticker}` per contract
+through the same client the bot uses (so the client's read-only guard
+applies), and **the alert journal is never modified** - the comparison goes
+into a sidecar file `logs/reconciliation.csv`.
+
+What you get:
+
+* `agree` / `disagree` - how often the bot's win/loss label matches Kalshi's
+  official result. A mismatch means the bot read a different price than the
+  one it settled against, so that row's label *and* its P/L are wrong.
+* `the take-profit rule saved` - for the take-profit exits the tool also
+  shows what the position would have been worth if it had been held to the
+  expiry. This is what tells you whether the take-profit is doing the work.
+
+The probe needs network access to Kalshi (through `kalshi.proxy` if your
+host cannot reach it directly).
+
 ---
 
 ## 8. Run it 24/7 on a VPS

@@ -1,0 +1,452 @@
+"""
+Read-only settlement reconciliation (bot verdict vs. Kalshi's official result).
+
+Why this exists
+---------------
+The bot decides win/loss from its *own* price reading at the close - the
+Pyth spot feed.  Kalshi decides the official result from its own reference
+price: the CF Benchmarks 60 second average for the crypto series and a
+COMEX-style print for the metals.  The two references are not identical,
+and the measured basis (0.1% - 1.1%) is *larger* than the price move the
+setups trigger on (0.1% - 0.35%).  A trade that ended 0.2% away from the
+target can therefore be booked as a loss by the bot and settled as a win
+by Kalshi - or the other way round.
+
+This module asks Kalshi what the official result was and compares it with
+what the journal says.  It is strictly read-only:
+
+* one ``GET /markets/{ticker}`` per settled contract, through the same
+  :class:`~k15m.kalshi.KalshiClient` the bot uses, so the client's
+  ``_assert_read_only`` guard applies to every call;
+* nothing is written back into the alert journal - the comparison is written
+  to a sidecar file (``logs/reconciliation.csv``) so the journal format
+  stays untouched;
+* no order, portfolio or cancellation endpoint is ever touched.
+
+    python -m k15m.reconcile
+    python -m k15m.reconcile --logbook logs/alerts.csv --include-tp
+    python -m k15m.reconcile --json
+
+The journal is the source of truth for *what the bot did*; Kalshi is the
+source of truth for *what actually happened*.  Where they disagree, the
+journal's win/loss labels are wrong and every P/L number derived from them
+is wrong by the same amount.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import csv
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence
+
+try:  # optional dependency, only needed for the .env file
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except Exception:  # noqa: BLE001
+    pass
+
+
+# ---------------------------------------------------------------- helpers
+
+def _num(value: Any) -> Optional[float]:
+    """Parse a number out of a journal cell; None when it is empty or broken."""
+    try:
+        text = str(value).strip()
+        if not text:
+            return None
+        return float(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _pct(value: Optional[float]) -> str:
+    if value is None:
+        return "-"
+    return f"{value:+.3f}"
+
+
+def _cents(value: Optional[float]) -> str:
+    if value is None:
+        return "-"
+    return f"{value:+.0f}c"
+
+
+def read_rows(path: str | Path) -> List[Dict[str, str]]:
+    """Read the journal (same helper the P/L report uses)."""
+    from .report import read_rows as _read_rows
+
+    return _read_rows(path)
+
+
+# --------------------------------------------------------------- verdicts
+
+def traded_side(row: Dict[str, str]) -> Optional[str]:
+    """The side the bot bought: 'yes' or 'no'."""
+    direction = str(row.get("direction", "") or "").strip().lower()
+    if direction in ("yes", "no"):
+        return direction
+    return None
+
+
+def bot_winning_side(row: Dict[str, str]) -> Optional[str]:
+    """
+    Which side won, according to the bot.
+
+    Mirrors ``engine.py``: a YES position wins when the settlement price is
+    at or above the target, a NO position wins when it is below it.  Only
+    rows the bot actually settled (win/loss) produce a verdict - a take
+    profit exit was closed before the expiry and carries no verdict.
+    """
+    outcome = str(row.get("outcome", "") or "").strip().lower()
+    if outcome not in ("win", "loss"):
+        return None
+    price = _num(row.get("settlement_price"))
+    target = _num(row.get("target_price"))
+    if price is None or target is None:
+        return None
+    side = traded_side(row)
+    if side is None:
+        return None
+    # The same comparison the engine uses, and then the side that won:
+    # the traded side when the position won, the opposite one when it lost.
+    won = price >= target if side == "yes" else price < target
+    if won:
+        return side
+    return "no" if side == "yes" else "yes"
+
+
+def official_result(market: Dict[str, Any]) -> Optional[str]:
+    """Kalshi's official result for a settled market: 'yes', 'no' or None."""
+    raw = market.get("result")
+    if raw is None:
+        return None
+    text = str(raw).strip().lower()
+    return text if text in ("yes", "no") else None
+
+
+def official_target(market: Dict[str, Any]) -> Optional[float]:
+    """
+    Kalshi's own target price for the contract.
+
+    For a "price up in the next 15 minutes" market this is ``floor_strike``
+    (the "Target Price" printed in the contract subtitle).  ``cap_strike`` is
+    only used as a fallback for the mirrored "price down" markets.
+    """
+    for key in ("floor_strike", "cap_strike"):
+        value = market.get(key)
+        if value is None:
+            continue
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+# ------------------------------------------------------------- comparison
+
+def compare_row(row: Dict[str, str], market: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Compare one journal row with Kalshi's official market state.
+
+    The returned dict is flat so it can be written to a CSV as is.
+    """
+    ticker = str(row.get("ticker", "") or "")
+    outcome = str(row.get("outcome", "") or "").strip().lower()
+    entry = _num(row.get("entry_ask_cents"))
+    booked_pnl = _num(row.get("pnl_cents"))
+    settlement = _num(row.get("settlement_price"))
+    journal_target = _num(row.get("target_price"))
+    kalshi_target = official_target(market)
+    official = official_result(market)
+    bot_side = bot_winning_side(row)
+    side = traded_side(row)
+
+    basis_gap = None
+    reference = kalshi_target if kalshi_target is not None else journal_target
+    if settlement is not None and reference:
+        basis_gap = (settlement - reference) / reference * 100.0
+
+    target_match = None
+    if journal_target is not None and kalshi_target is not None:
+        target_match = abs(journal_target - kalshi_target) <= max(1e-9, abs(kalshi_target) * 1e-9)
+
+    # A verdict exists only for rows the bot settled to expiry.
+    match = None
+    if bot_side is not None and official is not None:
+        match = bot_side == official
+
+    # What the P/L would have been if Kalshi's official result had been used.
+    corrected_pnl = booked_pnl
+    if match is False and side is not None and official is not None and entry is not None:
+        corrected_pnl = (100.0 - entry) if official == side else -entry
+
+    # Counterfactual for a take-profit exit: the position was closed before
+    # the expiry, so it carries no verdict.  Kalshi's official result tells us
+    # what the position would have been worth if it had been held to the end.
+    expiry_pnl = None
+    if outcome == "tp" and side is not None and official is not None and entry is not None:
+        expiry_pnl = (100.0 - entry) if official == side else -entry
+
+    return {
+        "alert_ts_iso": str(row.get("alert_ts_iso", "") or ""),
+        "asset": str(row.get("asset", "") or ""),
+        "setup": str(row.get("setup", "") or ""),
+        "ticker": ticker,
+        "direction": side or "",
+        "entry_ask_cents": entry,
+        "outcome": outcome,
+        "booked_pnl_cents": booked_pnl,
+        "corrected_pnl_cents": corrected_pnl,
+        "expiry_pnl_if_held_cents": expiry_pnl,
+        "settlement_price": settlement,
+        "journal_target": journal_target,
+        "kalshi_target": kalshi_target,
+        "target_match": target_match,
+        "bot_side": bot_side or "",
+        "official_side": official or "",
+        "match": match,
+        "basis_gap_pct": basis_gap,
+        "market_status": str(market.get("status", "") or ""),
+        "error": str(market.get("_error", "") or ""),
+    }
+
+
+def summarize(comparisons: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Aggregate the comparison into counters and P/L totals."""
+    settled = [c for c in comparisons if c["match"] is not None]
+    agree = [c for c in settled if c["match"] is True]
+    disagree = [c for c in settled if c["match"] is False]
+
+    def _total(rows: Iterable[Dict[str, Any]], key: str) -> float:
+        return sum(float(c.get(key) or 0.0) for c in rows)
+
+    by_asset: Dict[str, Dict[str, int]] = {}
+    for c in settled:
+        entry = by_asset.setdefault(c["asset"], {"checked": 0, "agree": 0, "disagree": 0})
+        entry["checked"] += 1
+        entry["agree" if c["match"] else "disagree"] += 1
+
+    tp_rows = [c for c in comparisons if c["outcome"] == "tp" and c["official_side"]]
+    tp_right = [c for c in tp_rows if c["official_side"] == c["direction"]]
+    tp_booked = _total(tp_rows, "booked_pnl_cents")
+    tp_held = _total(tp_rows, "expiry_pnl_if_held_cents")
+    journal_total = _total(
+        [c for c in comparisons if c["booked_pnl_cents"] is not None], "booked_pnl_cents"
+    )
+
+    return {
+        "settled_checked": len(settled),
+        "agree": len(agree),
+        "disagree": len(disagree),
+        "booked_pnl_cents": _total(settled, "booked_pnl_cents"),
+        "corrected_pnl_cents": _total(settled, "corrected_pnl_cents"),
+        "by_asset": by_asset,
+        "tp_rows": len(tp_rows),
+        "tp_direction_right": len(tp_right),
+        "tp_direction_wrong": len(tp_rows) - len(tp_right),
+        "tp_booked_pnl_cents": tp_booked,
+        "tp_held_pnl_cents": tp_held,
+        "tp_saved_cents": tp_booked - tp_held,
+        "journal_total_pnl_cents": journal_total,
+        "unresolved": len([c for c in comparisons if not c["official_side"] and not c["error"]]),
+        "errors": len([c for c in comparisons if c["error"]]),
+    }
+
+
+# ---------------------------------------------------------------- fetching
+
+async def fetch_markets(
+    client: Any,
+    tickers: Sequence[str],
+    delay_s: float = 0.25,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Fetch the official state of every ticker.
+
+    One request at a time with a small pause, so the reconciliation stays
+    well inside the read rate limit even on a shared connection.
+    """
+    out: Dict[str, Dict[str, Any]] = {}
+    for ticker in tickers:
+        try:
+            out[ticker] = await client.get_market(ticker)
+        except Exception as exc:  # noqa: BLE001 - a failed lookup must not kill the run
+            out[ticker] = {"_error": str(exc)}
+        if delay_s:
+            await asyncio.sleep(delay_s)
+    return out
+
+
+# --------------------------------------------------------------- printing
+
+def format_reconciliation(comparisons: Sequence[Dict[str, Any]]) -> List[str]:
+    """The per-trade comparison table."""
+    lines = [
+        f"{'TIME':19} {'ASSET/SETUP':16} {'DIR':4} {'ENTRY':>5} {'BOOKED':>7} "
+        f"{'BOT':>5} {'KALSHI':>6} {'MATCH':>6} {'BASIS%':>8}  TICKER",
+    ]
+    for c in comparisons:
+        match = "" if c["match"] is None else ("yes" if c["match"] else "MISMATCH")
+        lines.append(
+            f"{c['alert_ts_iso'][:19]:19} "
+            f"{c['asset'] + '/' + c['setup']:16} "
+            f"{c['direction'].upper():4} "
+            f"{_cents(c['entry_ask_cents']):>5} "
+            f"{_cents(c['booked_pnl_cents']):>7} "
+            f"{c['bot_side'] or '-':>5} "
+            f"{c['official_side'] or '-':>6} "
+            f"{match:>6} "
+            f"{_pct(c['basis_gap_pct']):>8}  "
+            f"{c['ticker']}"
+            + (f"  ERR {c['error'][:40]}" if c["error"] else "")
+        )
+    return lines
+
+
+def format_summary(summary: Dict[str, Any]) -> List[str]:
+    lines = [
+        "",
+        "== Reconciliation summary (read-only) ==",
+        f"settled trades checked : {summary['settled_checked']}",
+        f"agree with Kalshi      : {summary['agree']}",
+        f"disagree with Kalshi   : {summary['disagree']}",
+        f"settled P/L (booked)   : {_cents(summary['booked_pnl_cents'])}",
+        f"settled P/L (official) : {_cents(summary['corrected_pnl_cents'])}",
+    ]
+    if summary["by_asset"]:
+        lines.append("")
+        lines.append(f"{'ASSET':12} {'CHECKED':>8} {'AGREE':>6} {'DISAGREE':>9}")
+        for asset, entry in sorted(summary["by_asset"].items()):
+            lines.append(
+                f"{asset:12} {entry['checked']:8d} {entry['agree']:6d} {entry['disagree']:9d}"
+            )
+    if summary["tp_rows"]:
+        lines.append("")
+        lines.append(
+            f"take-profit exits          : {summary['tp_rows']}"
+            f"  (direction right at expiry in {summary['tp_direction_right']},"
+            f" wrong in {summary['tp_direction_wrong']})"
+        )
+        lines.append("what the take-profit exits were worth:")
+        lines.append(f"  booked (closed at the target) : {_cents(summary['tp_booked_pnl_cents'])}")
+        lines.append(f"  if held to the expiry instead  : {_cents(summary['tp_held_pnl_cents'])}")
+        lines.append(f"  the take-profit rule saved      : {_cents(summary['tp_saved_cents'])}")
+    lines.append("")
+    lines.append(f"journal total P/L (settled + tp)  : {_cents(summary['journal_total_pnl_cents'])}")
+    lines.append("")
+    lines.append("'BOT' is the side the journal says won, 'KALSHI' the official result.")
+    lines.append("A MISMATCH means the bot's own price reading disagreed with the")
+    lines.append("settlement, so that row's win/loss label (and its P/L) is wrong.")
+    return lines
+
+
+CAVEATS = [
+    "",
+    "== Caveats ==",
+    "- read-only: one GET per settled contract, no trading endpoint, the",
+    "  alert journal is not modified",
+    "- a disagreement can be caused by the bot reading a different price",
+    "  source than Kalshi settles against; it is not proof of a bad trade",
+    "- a take-profit exit was closed before the expiry, so it has no verdict;",
+    "  Kalshi's result only shows whether the direction was right in the end",
+]
+
+
+# -------------------------------------------------------------------- cli
+
+def write_csv(path: str | Path, comparisons: Sequence[Dict[str, Any]]) -> None:
+    """Write the comparison to a sidecar CSV (the journal stays untouched)."""
+    if not comparisons:
+        return
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fields = list(comparisons[0].keys())
+    with target.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fields)
+        writer.writeheader()
+        for row in comparisons:
+            writer.writerow(row)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Read-only reconciliation of the alert journal against Kalshi's official results.")
+    parser.add_argument("--logbook", default="logs/alerts.csv",
+                        help="path of the CSV alert journal (default: logs/alerts.csv)")
+    parser.add_argument("--config", default="config.yaml",
+                        help="path of the config file (default: config.yaml)")
+    parser.add_argument("--out", default="logs/reconciliation.csv",
+                        help="sidecar CSV with the per-trade comparison")
+    parser.add_argument("--include-tp", action="store_true",
+                        help="also check take-profit exits (they carry no verdict)")
+    parser.add_argument("--json", action="store_true", help="print JSON instead of text")
+    parser.add_argument("--delay", type=float, default=0.25,
+                        help="pause between requests in seconds (default: 0.25)")
+    return parser
+
+
+async def run(args: argparse.Namespace) -> int:
+    import aiohttp
+
+    from .config import Config
+    from .kalshi import KalshiClient
+
+    rows = read_rows(args.logbook)
+    if not rows:
+        print(f"No rows in {args.logbook} - nothing to reconcile.")
+        return 0
+
+    # Only settled trades carry a verdict.  Take-profit exits are optional
+    # extra information (they were closed before the expiry).
+    wanted = [r for r in rows if str(r.get("outcome", "")).strip().lower() in ("win", "loss")]
+    if args.include_tp:
+        wanted += [r for r in rows if str(r.get("outcome", "")).strip().lower() == "tp"]
+    if not wanted:
+        print("No settled trades in the journal yet - nothing to reconcile.")
+        return 0
+
+    tickers: List[str] = []
+    for row in wanted:
+        ticker = str(row.get("ticker", "") or "").strip()
+        if ticker and ticker not in tickers:
+            tickers.append(ticker)
+
+    config = Config.load(args.config, settings=None)
+    async with aiohttp.ClientSession() as session:
+        client = KalshiClient(config.section("kalshi"), session)
+        print(f"Reconciling {len(tickers)} contracts against Kalshi (read-only)...")
+        markets = await fetch_markets(client, tickers, delay_s=args.delay)
+
+    comparisons = [compare_row(row, markets.get(str(row.get("ticker", "")), {})) for row in wanted]
+    summary = summarize(comparisons)
+
+    write_csv(args.out, comparisons)
+
+    if args.json:
+        print(json.dumps({"summary": summary, "trades": comparisons}, indent=2, default=str))
+        return 0
+
+    print()
+    for line in format_reconciliation(comparisons):
+        print(line)
+    for line in format_summary(summary):
+        print(line)
+    for line in CAVEATS:
+        print(line)
+    print(f"\nwritten: {args.out}")
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    return asyncio.run(run(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
