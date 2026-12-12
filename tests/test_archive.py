@@ -162,8 +162,11 @@ def test_report_filters_by_time_window():
     assert [r["ticker"] for r in kept] == ["NEW"]
     kept = filter_rows(rows, until=150.0)
     assert [r["ticker"] for r in kept] == ["OLD"]
-    kept = filter_rows(rows, since="1970-01-01T00:00:00", until="1970-01-01T00:00:00")
-    assert len(kept) == 2
+    kept = filter_rows(rows, since=50.0, until=150.0)
+    assert [r["ticker"] for r in kept] == ["OLD"]
+    # an ISO cut-off works as well
+    kept = filter_rows(rows, since="1970-01-01T00:00:01")
+    assert [r["ticker"] for r in kept] == ["OLD", "NEW"]
 
 
 def test_logbook_survives_a_rotated_journal(tmp_path):
