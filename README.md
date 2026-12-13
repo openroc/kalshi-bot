@@ -48,10 +48,16 @@ Optional **filters** (each on/off; when on, **all** of them must agree):
 
 **Reliability:** one alert per setup per contract window (cooldown), plus a
 per-asset cooldown, an hourly cap and a **per-window cap** (at most 2 alerts
-per 15-minute window, see 4); a Telegram health message when a feed
+per 15-minute window, see 4); two optional per-contract guards (one setup
+per contract, an open exposure cap - both off by default, see 4); a Telegram
+health message when a feed
 disconnects or goes stale — naming the cause (missing key, timeout, …) on both
 sides (price feed *and* market feed), since either one stops every alert;
 trading-hours gating so you never get a false alert from a closed market.
+
+**Exit reminder:** if a setup carries a stop level, the bot tells you when
+the position lost too much. It reminds — it never closes anything, and the
+bot never trades at all (see 4).
 
 **Journal:** every alert is written to `logs/alerts.csv` with the odds at the
 alert, at take-profit and at expiry, the settlement price and the outcome.
@@ -483,6 +489,144 @@ Two limits worth knowing:
 
 `0` turns the cap off.
 
+### The exit reminder (`stop_loss_cents` / `stop_loss_pct`)
+
+The bot never trades, so it cannot close a position. It can tell you that a
+position is in trouble - that is what this reminder is, and nothing more.
+
+Each setup block may carry a stop level, in two ways:
+
+```yaml
+      dip:
+        stop_loss_cents: 10     # 10¢ below the entry price
+        stop_loss_pct: 30       # ... or 30 % of the entry price
+```
+
+`stop_loss_cents` is an absolute distance from the entry price,
+`stop_loss_pct` a share of it. The absolute value wins when both are set.
+Both are **off by default** (the shipped config sets neither).
+
+When the alert is on and the position loses too much, the bot sends one
+message per alert:
+
+```text
+[gold] ⚠️ EXIT ADVISORY - Dip
+Ticker: KXGOLD15M-26DEC091215-30
+Buy YES at 12¢ is worth 3¢ now (-9¢, stop level 2¢)
+Consider closing the position - the bot does not trade.
+```
+
+The rules that matter:
+
+* **It watches the bid of the side you bought** (YES → `yes_bid`, NO →
+  `no_bid`), not the mid price. The mid falls back to the last traded
+  price, which is not an exit quote at all.
+* **The level is read from the configuration every time**, so a restart or a
+  runtime `/set` is picked up immediately - it is never a snapshot of the
+  moment the alert fired.
+* **One message per alert per process.** The flag lives in memory, so
+  after a restart an alert that was re-adopted from the journal can be
+  reminded about a second time.
+* **A take profit wins.** The reminder is checked after the take profit,
+  so a contract that just hit its target is never also told to close.
+* **Nothing is written to the journal.** The CSV keeps its 21 columns; the
+  reminder is a message, not a row.
+
+**How noisy would it be?** The journal has no bid path, so this cannot be
+backtested - the honest answer is an upper bound on the affected alerts,
+computed from the recorded entries and outcomes:
+
+| stop level | losing alerts it would touch | share of all losing alerts |
+|---|---|---|
+| 6¢ | 82 | 60 % |
+| 8¢ | 75 | 55 % |
+| 10¢ | 65 | 48 % |
+| 12¢ | 46 | 34 % |
+
+Those are *estimates, not a backtest*: they say how many losing alerts a
+stop level would have reached at the end of the contract, not what the
+position was worth on the way there. Even the loosest level touches a third
+of the losing alerts, so start high (`stop_loss_cents: 12`) if you switch it
+on, and treat the first days as noise.
+
+### One setup per contract (`one_setup_per_contract`)
+
+The journal shows two setups stacking on the same contract - once even with
+**opposite** directions (buy NO at 15¢ and buy YES at 98¢ on the same
+contract, minutes apart). That is contradictory advice, not two tips.
+
+`risk.one_setup_per_contract: true` lets the first setup that fires keep the
+contract; the other setups are told why:
+
+```text
+momentum: another setup already alerted on this contract
+```
+
+It is **off by default**. On the recorded journal it would have refused
+**8 alerts** (the contracts that carried two). Which of the two setups was
+right is not something the sample can answer, so the guard ships switched
+off - turn it on if you would rather have one advice per contract than the
+sharper of the two.
+
+A closed position frees the contract again: an alert that hit its take
+profit counts as closed (the journal books it as `tp` right away), and so
+does an alert that ran to expiry.
+
+The guard works **inside one process**. Two bots on two machines still
+advise the same contract twice - that cannot be solved by a single-machine
+limit, only by deduplicating the journals afterwards (see 7.7).
+
+### The open exposure cap (`max_open_exposure_cents`)
+
+The second guard caps how much an asset can be into at the same time. The
+exposure of an asset is the sum of the entry prices of its alerts that are
+still open - what it would cost to open all of them at once.
+
+`risk.max_open_exposure_cents: 30` refuses an alert when the exposure plus
+the new entry is over the cap:
+
+```text
+momentum: open exposure 20c + 12c > cap 30c
+```
+
+The **first alert of an asset always goes through** - the cap limits the
+*additional* ones, so a single position is never blocked by its own size.
+
+It is also **off by default** (`0`). On the recorded journal it refuses
+**nothing at all**: at 20¢, 25¢, 30¢, 40¢ and 50¢ the number of refused
+alerts is 0, because the shipped rules (fade off, momentum entry ≥ 12¢)
+never leave much open at the same time. It only earns its keep if you
+switch the fade back on or loosen the momentum floor - so it is a guard for
+a future configuration, not a fix for a recorded loss. Like every other
+limit here it counts **per machine**: a Windows bot and a mac13 bot each
+count their own.
+
+### Measuring a setup before you tune it
+
+Every threshold in this bot is worth as much as the sample it was picked
+from. `scripts/setup_stats.py` reports, per setup: how many alerts there
+were, the win rate, the **break-even win rate** the setup needs, the
+expected value, the entry-price distribution and how many trading days the
+sample covers - and then it states whether the sample is big enough to draw
+a conclusion from: **at least 30 closed alerts over at least 3 trading
+days**. Below that line the numbers are printed but marked
+"too small - do not tune".
+
+```powershell
+.\.venv\Scripts\python.exe scripts\setup_stats.py logs\alerts.csv
+```
+
+Over the combined journal of both machines the tool says:
+
+| setup | n | closed | win% | break-even | P/L | days | verdict |
+|---|---|---|---|---|---|---|---|
+| dip | 6 | 6 | 33.3 % | 55.2 % | −22¢ | 2 | too small |
+| fade | 78 | 77 | 20.8 % | 42.3 % | −431¢ | 2 | too small |
+| momentum | 18 | 18 | 55.6 % | 36.8 % | +64¢ | 2 | too small |
+
+Fade clears the count but not the days: the journal covers two trading days
+so far. See 7.7 for the full output and for how to combine two machines.
+
 ---
 
 ## 5. Telegram commands (your chat id only)
@@ -562,6 +706,10 @@ default).
 | `<asset>.setups.<setup>.directions` | Optional whitelist of the trade directions a setup may use, e.g. `directions: ["NO"]`. Without the key both sides fire; an empty list trades neither side (see 4). |
 | `<asset>.setups.momentum.min_ask_cents` | Entry floor for the scalp. The shipped config uses `12`: the recorded entries below 12¢ never reached their +12¢ target (in-sample, see 4). |
 | `risk.max_alerts_per_window` / `risk.alert_window_s` | Cap on the alerts per window across **all** assets (`2` per `900` s in the shipped config, `0` = no cap). The windows are aligned to the contract quarters. The counter is per machine, not global (see 4). |
+| `risk.one_setup_per_contract` | `true` lets only the first setup keep a contract, so two setups (or two opposite sides) cannot advise on the same contract. `false` in the shipped config (see 4). |
+| `risk.max_open_exposure_cents` | Cap on the open exposure of one asset, in cents - the sum of the entry prices of its alerts that are still open. `0` = no cap; the first alert of an asset always goes through. Per machine (see 4). |
+| `<asset>.setups.<setup>.stop_loss_cents` | Distance from the entry price, in cents, at which the bot sends the **exit reminder**. `0`/absent = no reminder. The bot never closes anything (see 4). |
+| `<asset>.setups.<setup>.stop_loss_pct` | The same level as a percentage of the entry price (e.g. `30` = 30 % below the entry). `stop_loss_cents` wins when both are set. `stop_loss_pct` is a percentage **of the entry price**, not of the contract value (see 4). |
 
 ### Adding another 15-minute series (SPX, WTI, copper, …)
 
@@ -827,6 +975,65 @@ reading 10¢ looks positive (+129¢) and 12¢ is flat (+8¢). Two readings that
 disagree cannot decide the question, and 38 of the 78 recorded fades were
 settled NO - the side the wide reading flatters. See 4.
 
+### 7.7 Measuring a setup (the Layer 3 statistics)
+
+`scripts/setup_stats.py` reads the journal and reports what every setup has
+actually done so far. It is read-only: no network, no Telegram, no trading
+endpoint, safe to run next to a live bot.
+
+```powershell
+# one journal
+.\.venv\Scripts\python.exe scripts\setup_stats.py logs\alerts.csv
+
+# the journal plus the archived eras
+.\.venv\Scripts\python.exe scripts\setup_stats.py logs\alerts.csv logs\archive\alerts-*.csv
+
+# machine readable
+.\.venv\Scripts\python.exe scripts\setup_stats.py logs\alerts.csv --json
+```
+
+The output has three blocks: per setup, per setup **and side**, and per
+asset. Each line carries the number of alerts, the number of closed ones,
+the win rate, the break-even win rate, the P/L, the expected value, the
+entry-price range and the number of trading days - and a verdict:
+
+```text
+A threshold may only be moved when a setup has at least 30 closed alerts over at least 3 trading days.  Below that the numbers above are noise.
+```
+
+**Two machines, one journal.** A Windows bot and a mac13 bot watch the same
+markets and report the same signals, so their rows must not be added up.
+The tool therefore deduplicates by `(ticker, setup, direction)`: one
+contract, one setup and one side is one signal, however many bots saw it.
+The entry price is deliberately *not* part of the key - two bots that see
+the same signal a second apart quote slightly different prices, and that is
+the same alert. `--reference` names the journal that wins when the same
+alert shows up twice; use the mac13 journal as the reference.
+
+Over the combined journal of both machines (Windows live + mac13 live +
+mac13 archive, mac13 as the reference) the tool reports **102 alerts over
+2 trading days**, 39 duplicate rows dropped:
+
+```text
+SETUP               n closed   win% breakeven      P/L      EV        entry days  VERDICT
+dip                 6      6  33.3%     55.2%   -22.0c   -3.7c       5c-15c    2  too small - do not tune
+fade               78     77  20.8%     42.3%  -431.0c   -5.6c       5c-15c    2  too small - do not tune
+momentum           18     18  55.6%     36.8%   +64.0c   +3.6c       3c-38c    2  too small - do not tune
+```
+
+Read it as a description of the past, not as a verdict on the setups: with
+two trading days in the journal, none of these setups has reached the
+sample gate yet, and the numbers should not be used to move a threshold.
+The momentum line is the reason it is worth keeping - it is the only setup
+above its break-even rate - but at 18 closed alerts over two days that is a
+hint, not an edge.
+
+The break-even rate is the win rate the setup needs to make the recorded
+average win pay for the recorded average loss
+(`average loss / (average win + average loss)`), so "win% above break-even"
+is the only comparison that is fair between a cheap setup and an expensive
+one.
+
 ---
 
 ## 8. Run it 24/7 on a VPS
@@ -985,6 +1192,7 @@ k15m/
   telegram.py       Bot API send + long-poll commands
   logbook.py        CSV journal
   report.py         read-only P/L report over the journal
+  setup_stats.py    per-setup statistics + the sample gate (n >= 30, days >= 3)
   reconcile.py      read-only comparison against Kalshi's official results
   tune_dip_tp.py    read-only counterfactual for the dip take profit
   archive.py        splits the journal into eras (old rows -> archive file)
@@ -997,6 +1205,7 @@ scripts/
   report_pnl.py     P/L report for any journal CSV
   reconcile_settlements.py  journal vs. Kalshi's official results
   tune_dip_tp.py    re-tune the dip take profit from the journal
+  setup_stats.py    per-setup statistics over one or more journals
   archive_journal.py  split the journal into eras (old rows -> archive)
   claim_open_alerts_once.py  settle the alerts a restart left open, without restarting
 deploy/

@@ -91,6 +91,17 @@ risk:
   max_alerts_per_window: 2
   # Length of that window in seconds (900 = one 15-minute contract).
   alert_window_s: 900
+  # One open alert per contract: while a contract carries an open alert,
+  # the other setups are not allowed to alert on it.  Off by default - the
+  # journal showed two setups stacking on one contract (once even with
+  # opposite directions), but the sample is too small to say which of the
+  # two was right.  Set it to true to switch the guard on.
+  one_setup_per_contract: false
+  # Max open exposure per asset, in cents: the sum of the entry prices of
+  # the alerts of that asset that are still open.  The first alert of an
+  # asset always goes through, so a single position is never blocked by
+  # its own size; the cap only limits the additional ones.  0 = no cap.
+  max_open_exposure_cents: 0
   # Only fire alerts when the contract has traded at least this many contracts.
   min_contract_volume: 0
 

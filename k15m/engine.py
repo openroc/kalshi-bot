@@ -122,6 +122,9 @@ class ActiveAlert:
     # True when the alert was re-adopted from the journal instead of fired
     # by this process (see ``Engine.claim_open_alerts``).
     claimed: bool = False
+    # True once the advisory exit note was sent for this alert (the stop
+    # level is advisory, so it is announced once and then left alone).
+    stop_warned: bool = False
 
 
 class Engine:
@@ -438,6 +441,127 @@ class Engine:
             log.info("window alert counter seeded from the journal: %d alert(s) so far", count)
 
     # =================================================================
+    # the per-contract guards (one setup per contract, exposure cap)
+    # =================================================================
+    def _one_setup_per_contract(self) -> bool:
+        """
+        May only one setup hold an open alert on a contract?
+
+        Off by default.  The recorded journal showed two setups stacking on
+        the same contract - including a pair that advised the opposite sides
+        of the same contract minutes apart.  When the guard is on, the first
+        setup that fires keeps the contract and the others are told why.
+        """
+        risk = self.config.get("risk", {}) or {}
+        return bool(risk.get("one_setup_per_contract", False))
+
+    def _max_open_exposure_cents(self) -> int:
+        """
+        Max open exposure per asset, in cents (0 = no cap).
+
+        The exposure is the sum of the entry prices of the alerts of that
+        asset that are still open - i.e. what it would cost to open all of
+        them at once.  The first alert of an asset always goes through: the
+        cap limits the *additional* ones, so a single position can never be
+        blocked by its own size.
+        """
+        risk = self.config.get("risk", {}) or {}
+        return int(risk.get("max_open_exposure_cents", 0) or 0)
+
+    @staticmethod
+    def _still_open(alert: ActiveAlert) -> bool:
+        """
+        Is this alert still an open position?
+
+        An alert that hit its take profit is closed: the journal books it as
+        ``tp`` right away and a restart does not adopt it again.  It
+        therefore does not count towards the open exposure and it does not
+        hold the contract for the other setups.
+        """
+        return not alert.tp_hit and not alert.settled
+
+    def _open_alerts_for_ticker(self, ticker: str) -> List[ActiveAlert]:
+        """The alerts that are still open on this contract."""
+        return [
+            a for a in self._active.values()
+            if a.ticker == ticker and self._still_open(a)
+        ]
+
+    def _open_exposure_cents(self, asset: str) -> int:
+        """The open exposure of one asset, in cents."""
+        return sum(
+            a.entry_ask for a in self._active.values()
+            if a.asset == asset and self._still_open(a)
+        )
+
+    # =================================================================
+    # the advisory exit (stop) level
+    # =================================================================
+    def _stop_threshold(self, alert: ActiveAlert) -> Optional[int]:
+        """
+        The price the traded side has to reach for the exit advice.
+
+        Two ways to say it, both per setup and both off by default:
+        ``stop_loss_cents`` (an absolute distance from the entry price) and
+        ``stop_loss_pct`` (a share of the entry price).  The absolute value
+        wins when both are set.
+
+        The level is read from the configuration every time, so a restart or
+        a runtime ``/set`` is picked up - it is never a memory of the moment
+        the alert fired.
+        """
+        settings = self.effective_settings(alert.asset, alert.setup)
+        cents = int(settings.get("stop_loss_cents", 0) or 0)
+        if cents > 0:
+            return alert.entry_ask - cents
+        pct = float(settings.get("stop_loss_pct", 0) or 0)
+        if pct > 0:
+            return alert.entry_ask - int(round(alert.entry_ask * pct / 100.0))
+        return None
+
+    def _exit_bid(self, contract: Contract, direction: str) -> Optional[int]:
+        """
+        The bid of the traded side - the price an exit would really get.
+
+        The mid price is not used on purpose: the mid falls back to the last
+        traded price, which is not an exit quote at all.
+        """
+        if direction.upper() == "YES":
+            return contract.yes_bid
+        return contract.no_bid
+
+    async def _check_stop_advisory(self, alert: ActiveAlert, contract: Contract) -> None:
+        """
+        Send the exit advice when the position lost too much.
+
+        The bot never trades: this is a reminder, nothing else.  It is sent
+        once per alert and it is not written to the journal - the journal
+        format stays what it is.
+        """
+        if alert.stop_warned or alert.tp_hit or alert.settled:
+            return
+        threshold = self._stop_threshold(alert)
+        if threshold is None:
+            return
+        bid = self._exit_bid(contract, alert.direction)
+        if bid is None or bid > threshold:
+            return
+        alert.stop_warned = True
+        await self._send(self.format_stop_advisory(alert, bid, threshold))
+
+    def format_stop_advisory(self, alert: ActiveAlert, bid: int, threshold: int) -> str:
+        label = self.asset_label(alert.asset)
+        setup_label = SETUP_LABELS.get(alert.setup, alert.setup)
+        loss = alert.entry_ask - bid
+        return (
+            f"<b>[{label}]</b> ⚠️ EXIT ADVISORY - {setup_label}\n"
+            f"Ticker: <code>{alert.ticker}</code>\n"
+            f"Buy {alert.direction} at {alert.entry_ask}¢ is worth {bid}¢ now "
+            f"(-{loss}¢, stop level {threshold}¢)\n"
+            f"Consider closing the position - the bot does not trade."
+        )
+
+    # =================================================================
     # cooldown
     # =================================================================
     def _cooldown_ok(self, asset: str, setup: str, ticker: str, now: float) -> bool:
@@ -730,6 +854,22 @@ class Engine:
                 if not self._cooldown_ok(asset, setup, contract.ticker, now):
                     reasons[setup] = "cooldown (already alerted on this contract)"
                     continue
+
+                # ---- one setup per contract -----------------------------
+                if self._one_setup_per_contract() and self._open_alerts_for_ticker(contract.ticker):
+                    reasons[setup] = "another setup already alerted on this contract"
+                    continue
+
+                # ---- open exposure cap -----------------------------------
+                exposure_cap = self._max_open_exposure_cents()
+                if exposure_cap > 0:
+                    open_exposure = self._open_exposure_cents(asset)
+                    if open_exposure > 0 and open_exposure + int(candidate.entry_ask) > exposure_cap:
+                        reasons[setup] = (
+                            f"open exposure {open_exposure}c + {candidate.entry_ask}c "
+                            f"> cap {exposure_cap}c"
+                        )
+                        continue
 
                 if paused:
                     reasons[setup] = "alerts are paused"
@@ -1131,6 +1271,8 @@ class Engine:
                 continue
 
             # ---- take profit -------------------------------------------
+            # The take profit comes first: a contract that just hit its
+            # target must not also be told to close the position.
             if alert.tp_target and not alert.tp_hit:
                 ask = contract.ask_for(alert.direction)
                 if ask is not None and ask >= alert.tp_target:
@@ -1158,6 +1300,13 @@ class Engine:
                             # the outcome anyway, so only the TP odds are lost.
                             log.warning("could not journal the take profit of %s: %s",
                                         alert.ticker, exc)
+
+            # ---- advisory exit -----------------------------------------
+            # The bot does not trade, so this is a reminder and nothing
+            # else.  It is sent once per alert and never journalled.  It
+            # runs after the take profit on purpose: a contract that just
+            # hit its target is a winner, not a position to close.
+            await self._check_stop_advisory(alert, contract)
 
             # ---- settlement -------------------------------------------
             if now >= alert.close_time and not alert.settled:

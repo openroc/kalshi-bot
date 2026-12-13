@@ -1,0 +1,384 @@
+"""
+Layer 3 - the measurement layer.
+
+Every threshold change of this bot is only worth as much as the sample it was
+picked from.  This module reads the alert journal(s) and reports, per setup:
+
+  * how many alerts there were and how many of them are closed,
+  * the win rate, the average win and the average loss,
+  * the breakeven win rate - the win rate a setup needs to break even,
+  * the expected value per closed alert,
+  * the distribution of the entry prices,
+  * how many different trading days the sample covers,
+
+and - the point of the whole module - it states whether the sample is big
+enough to draw a conclusion from:
+
+    at least ``MIN_ALERTS`` closed alerts AND at least ``MIN_DAYS`` trading
+    days.
+
+Below that line the numbers are still printed, but they are marked as noise
+and must not be used to move a threshold.
+
+The module is read only: it never talks to Kalshi, never sends Telegram and
+never touches a trading endpoint.
+
+    python scripts/setup_stats.py logs/alerts.csv
+    python scripts/setup_stats.py logs/alerts.csv logs/archive/*.csv --json
+
+Two machines that run the same bot produce the same alerts, so their journals
+must not be added up.  The rows are therefore deduplicated by
+``(ticker, setup, direction)`` - one contract, one setup and one side is one
+signal, however many bots saw it.  ``--reference`` names the journal that
+wins when the same alert shows up twice.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from .report import SOURCE_KEY, filter_rows, outcome_of, parse_ts, read_journals
+
+#: A setup needs this many closed alerts before its numbers mean something.
+MIN_ALERTS = 30
+
+#: ...and they have to come from at least this many trading days.
+MIN_DAYS = 3
+
+_CLOSED = ("tp", "win", "loss")
+
+
+# ------------------------------------------------------------------ helpers
+def row_key(row: Dict[str, str]) -> Tuple[str, str, str]:
+    """
+    The identity of an alert: the contract, the setup and the side.
+
+    The entry price is not part of it: two bots that see the same signal a
+    second apart quote slightly different prices, and they are still the same
+    alert.  A contract lives 15 minutes and the bot never alerts the same
+    setup on the same contract twice, so one key is one signal.
+    """
+    return (
+        str(row.get("ticker", "") or ""),
+        str(row.get("setup", "") or ""),
+        str(row.get("direction", "") or ""),
+    )
+
+
+def _ts_of(row: Dict[str, str]) -> float:
+    ts = parse_ts(row.get("alert_ts"))
+    if ts is None:
+        ts = parse_ts(row.get("alert_ts_iso"))
+    return ts if ts is not None else 0.0
+
+
+def _rank(row: Dict[str, str]) -> int:
+    """How much a row is worth when the same alert shows up twice."""
+    outcome = outcome_of(row)
+    if outcome in _CLOSED:
+        return 2
+    if outcome == "open":
+        return 1
+    return 0
+
+
+def dedupe(
+    rows: List[Dict[str, str]], reference: Optional[str] = None
+) -> Tuple[List[Dict[str, str]], int]:
+    """
+    Drop the duplicated alerts.
+
+    The same signal seen by two bots (or by two processes) shows up twice in
+    the merged journals.  Such a row is one alert, not two, so the rows are
+    keyed by ``(ticker, setup, direction)``.
+
+    When the same alert is in two journals, the row of the reference journal
+    wins; without a reference the closed row wins (it carries the result),
+    and the earliest row breaks the tie.
+    """
+    best: Dict[Tuple[str, str, str], Dict[str, str]] = {}
+    order: Dict[Tuple[str, str, str], int] = {}
+    for index, row in enumerate(rows):
+        key = row_key(row)
+        if not key[0]:
+            continue
+        current = best.get(key)
+        if current is None:
+            best[key] = row
+            order[key] = index
+            continue
+        current_score = (
+            str(current.get(SOURCE_KEY, "") or "") == reference,
+            _rank(current),
+            -order[key],
+        )
+        row_score = (
+            str(row.get(SOURCE_KEY, "") or "") == reference,
+            _rank(row),
+            -index,
+        )
+        if row_score > current_score:
+            best[key] = row
+            order[key] = index
+    kept = sorted(best.values(), key=_ts_of)
+    return kept, len(rows) - len(kept)
+
+
+def _to_float(value: Any) -> Optional[float]:
+    try:
+        text = str(value or "").strip()
+        if not text:
+            return None
+        return float(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _day_of(row: Dict[str, str]) -> Optional[str]:
+    ts = parse_ts(row.get("alert_ts"))
+    if ts is None:
+        ts = parse_ts(row.get("alert_ts_iso"))
+    if ts is None:
+        return None
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
+
+
+# ------------------------------------------------------------------ stats
+def group_stats(rows: List[Dict[str, str]]) -> Dict[str, Any]:
+    """The numbers of one group of alerts (one setup, one asset, ...)."""
+    wins: List[float] = []
+    losses: List[float] = []
+    entries: List[float] = []
+    days: set = set()
+    pnl_total = 0.0
+    closed = 0
+    counts = {"tp": 0, "win": 0, "loss": 0, "unknown": 0, "open": 0}
+
+    for row in rows:
+        outcome = outcome_of(row)
+        counts[outcome] = counts.get(outcome, 0) + 1
+        pnl = _to_float(row.get("pnl_cents"))
+        if outcome in _CLOSED and pnl is not None:
+            closed += 1
+            pnl_total += pnl
+            (wins if pnl > 0 else losses).append(abs(pnl))
+        entry = _to_float(row.get("entry_ask_cents"))
+        if entry is not None:
+            entries.append(entry)
+        day = _day_of(row)
+        if day:
+            days.add(day)
+
+    avg_win = statistics.fmean(wins) if wins else None
+    avg_loss = statistics.fmean(losses) if losses else None
+    # The win rate that makes the setup break even: the average loss has to
+    # be paid by the average win, so h = avg_loss / (avg_win + avg_loss).
+    breakeven = None
+    if avg_win and avg_loss and (avg_win + avg_loss) > 0:
+        breakeven = avg_loss / (avg_win + avg_loss)
+
+    return {
+        "alerts": len(rows),
+        "closed": closed,
+        "open": counts["open"],
+        "unknown": counts["unknown"],
+        "wins": counts["tp"] + counts["win"],
+        "losses": counts["loss"],
+        "win_rate": ((counts["tp"] + counts["win"]) / closed) if closed else None,
+        "avg_win_cents": avg_win,
+        "avg_loss_cents": avg_loss,
+        "breakeven_win_rate": breakeven,
+        "pnl_cents": pnl_total,
+        "ev_cents": (pnl_total / closed) if closed else None,
+        "entry_min": min(entries) if entries else None,
+        "entry_median": statistics.median(entries) if entries else None,
+        "entry_max": max(entries) if entries else None,
+        "days": sorted(days),
+        "day_count": len(days),
+    }
+
+
+def _group(rows: List[Dict[str, str]], key) -> Dict[str, Dict[str, Any]]:
+    buckets: Dict[str, List[Dict[str, str]]] = {}
+    for row in rows:
+        buckets.setdefault(key(row), []).append(row)
+    return {name: group_stats(bucket) for name, bucket in buckets.items()}
+
+
+def setup_stats(
+    rows: List[Dict[str, str]],
+    min_alerts: int = MIN_ALERTS,
+    min_days: int = MIN_DAYS,
+) -> Dict[str, Any]:
+    """
+    The whole measurement of one journal (or of several merged ones).
+
+    ``sufficient`` says whether the sample of a setup may be used to move a
+    threshold: it needs ``min_alerts`` closed alerts over ``min_days``
+    trading days.
+    """
+    by_setup = _group(rows, lambda row: str(row.get("setup", "") or "?"))
+    by_setup_direction = _group(
+        rows,
+        lambda row: f"{row.get('setup', '?')}/{row.get('direction', '?')}",
+    )
+    by_asset = _group(rows, lambda row: str(row.get("asset", "") or "?"))
+
+    for name, stats in by_setup.items():
+        stats["sufficient"] = (
+            stats["closed"] >= min_alerts and stats["day_count"] >= min_days
+        )
+        stats["min_alerts"] = min_alerts
+        stats["min_days"] = min_days
+
+    return {
+        "alerts": len(rows),
+        "days": sorted({day for stats in by_setup.values() for day in stats["days"]}),
+        "by_setup": by_setup,
+        "by_setup_direction": by_setup_direction,
+        "by_asset": by_asset,
+        "min_alerts": min_alerts,
+        "min_days": min_days,
+    }
+
+
+# --------------------------------------------------------------- printing
+def _pct(value: Optional[float]) -> str:
+    return "-" if value is None else f"{value * 100:.1f}%"
+
+
+def _c(value: Optional[float]) -> str:
+    return "-" if value is None else f"{value:+.1f}c"
+
+
+def _plain(value: Optional[float]) -> str:
+    return "-" if value is None else f"{value:.0f}c"
+
+
+def format_stats(stats: Dict[str, Any], title: str = "per setup") -> List[str]:
+    """The measurement as a text block."""
+    lines: List[str] = []
+    lines.append(f"Setup statistics ({title})")
+    lines.append("=" * 72)
+    if not stats["alerts"]:
+        lines.append("no alerts in the journal(s)")
+        return lines
+    lines.append(
+        f"{stats['alerts']} alert(s) over {len(stats['days'])} trading day(s)"
+    )
+    lines.append("")
+
+    header = (
+        f"{'SETUP':16} {'n':>4} {'closed':>6} {'win%':>6} {'breakeven':>9} "
+        f"{'P/L':>8} {'EV':>7} {'entry':>12} {'days':>4}  VERDICT"
+    )
+    lines.append(header)
+    lines.append("-" * len(header))
+    for name in sorted(stats["by_setup"]):
+        s = stats["by_setup"][name]
+        entry = (
+            f"{_plain(s['entry_min'])}-{_plain(s['entry_max'])}"
+            if s["entry_min"] is not None
+            else "-"
+        )
+        verdict = "sample ok" if s["sufficient"] else "too small - do not tune"
+        lines.append(
+            f"{name:16} {s['alerts']:4} {s['closed']:6} {_pct(s['win_rate']):>6} "
+            f"{_pct(s['breakeven_win_rate']):>9} {_c(s['pnl_cents']):>8} "
+            f"{_c(s['ev_cents']):>7} {entry:>12} {s['day_count']:4}  {verdict}"
+        )
+
+    lines.append("")
+    lines.append("per setup and side")
+    lines.append("-" * len(header))
+    for name in sorted(stats["by_setup_direction"]):
+        s = stats["by_setup_direction"][name]
+        lines.append(
+            f"{name:16} {s['alerts']:4} {s['closed']:6} {_pct(s['win_rate']):>6} "
+            f"{_pct(s['breakeven_win_rate']):>9} {_c(s['pnl_cents']):>8} "
+            f"{_c(s['ev_cents']):>7} {'':>12} {s['day_count']:4}"
+        )
+
+    lines.append("")
+    lines.append("per asset")
+    lines.append("-" * len(header))
+    for name in sorted(stats["by_asset"]):
+        s = stats["by_asset"][name]
+        lines.append(
+            f"{name:16} {s['alerts']:4} {s['closed']:6} {_pct(s['win_rate']):>6} "
+            f"{_pct(s['breakeven_win_rate']):>9} {_c(s['pnl_cents']):>8} "
+            f"{_c(s['ev_cents']):>7} {'':>12} {s['day_count']:4}"
+        )
+
+    lines.append("")
+    lines.append(
+        f"A threshold may only be moved when a setup has at least "
+        f"{stats['min_alerts']} closed alerts over at least {stats['min_days']} "
+        f"trading days.  Below that the numbers above are noise."
+    )
+    return lines
+
+
+# --------------------------------------------------------------------- cli
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Per-setup statistics of the alert journal (read only)."
+    )
+    parser.add_argument(
+        "journals", nargs="*", default=["logs/alerts.csv"],
+        help="journal files (default: logs/alerts.csv)",
+    )
+    parser.add_argument(
+        "--reference", default=None,
+        help="the journal that wins when the same alert is in two files",
+    )
+    parser.add_argument(
+        "--min-alerts", type=int, default=MIN_ALERTS,
+        help=f"closed alerts a setup needs (default {MIN_ALERTS})",
+    )
+    parser.add_argument(
+        "--min-days", type=int, default=MIN_DAYS,
+        help=f"trading days a setup needs (default {MIN_DAYS})",
+    )
+    parser.add_argument("--since", default=None, help="only alerts after this time")
+    parser.add_argument("--until", default=None, help="only alerts before this time")
+    parser.add_argument("--json", action="store_true", help="print JSON instead of text")
+    args = parser.parse_args(argv)
+
+    rows = read_journals(args.journals)
+    reference = Path(args.reference).name if args.reference else None
+    rows, dropped = dedupe(rows, reference=reference)
+    rows = filter_rows(rows, since=args.since, until=args.until)
+    stats = setup_stats(rows, min_alerts=args.min_alerts, min_days=args.min_days)
+    stats["dropped_duplicates"] = dropped
+    stats["journals"] = [str(path) for path in args.journals]
+    stats["reference"] = reference
+
+    if args.json:
+        print(json.dumps(stats, indent=2, default=str))
+        return 0
+
+    for line in format_stats(stats):
+        print(line)
+    if dropped:
+        print("")
+        print(
+            f"{dropped} duplicate row(s) were dropped "
+            f"(the same alert seen by two bots)."
+        )
+        if not reference:
+            print(
+                "No --reference given: the rows of the first journal that holds "
+                "the alert were kept.  Pass --reference <journal> to be explicit."
+            )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
