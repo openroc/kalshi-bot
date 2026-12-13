@@ -442,6 +442,16 @@ back on still trades the NO side only: NO 38 alerts / 28.9 % / -138¢ against
 YES 40 alerts / 12.5 % / -305¢. The code path is unchanged and still covered
 by the tests - `enabled: true` per asset brings the setup back.
 
+**The full switch-off is the confirmed setting** (2026-12-13), and the Layer 3
+measurement (see 7.7) backs it: over the whole journal of both machines the
+fade is the only setup that reaches the sample gate - 97 closed alerts over
+3 trading days - at a 24.7 % hit rate against a 43.1 % break-even rate and
+-470¢. The NO side on its own is not the exception either (51 alerts,
+31.4 % against a 43.9 % break-even, -170¢). The alternatives that were on
+the table: keep the NO side with a cheaper entry (≤ 10¢) or leave the
+current ≤ 12¢ cap - both trade a setup that is measurably below its
+break-even rate, so the setup stays off.
+
 ### The per-window alert cap
 
 `risk.max_alerts_per_window` limits how many alerts the bot may send in one
