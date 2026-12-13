@@ -187,6 +187,9 @@ the new shape:
 A quote of `0.0000` means "no market here", not "free" – the bot treats it
 as a missing quote instead of a 0c price.
 
+A `*_dollars` field is always a **dollar** price: `"1.0000"` is $1.00 = 100c,
+never 1c. The old payload fields (`yes_bid` etc.) stay cent prices.
+
 > **Settlement source.** Kalshi resolves these contracts against its own
 > Pyth feed (`Metal.Index.1OZGOLD/USD` for gold, `Metal.Index.SILVER/USD`
 > for silver), while this bot watches the spot feeds `Metal.XAU/USD` /
