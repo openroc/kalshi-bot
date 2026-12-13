@@ -467,6 +467,10 @@ guard: when it is reached, every setup reports it in the watch log
 momentum: window cap reached (2 alerts per 15 min)
 ```
 
+**Two alerts per window is the confirmed setting** (2026-12-13). It is a
+deliberate trade of paper P/L for readability, not a profit rule - see the
+table below.
+
 **What it is for:** alert fatigue. A feed glitch or a market-wide move fires
 every asset at once, and ten alerts in one quarter is unreadable - and it
 correlates the alerts with each other.
