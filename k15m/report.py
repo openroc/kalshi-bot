@@ -25,10 +25,15 @@ fees and without slippage:
 * ``unknown`` - no settlement price was available, so nothing is booked.
 * empty     - the alert is still open (no outcome yet).
 
-The win/loss verdict is the bot's *own* reading of the underlying price at
-the close, not Kalshi's official settlement.  On the crypto series Kalshi
-settles against the CF Benchmarks 60s average while the bot watches the
+The win/loss verdict is usually the bot's *own* reading of the underlying
+price at the close, not Kalshi's official settlement.  On the crypto series
+Kalshi settles against the CF Benchmarks 60s average while the bot watches the
 Pyth spot, so a thin row can disagree with the real result.
+
+Rows that were booked from Kalshi's own finalized result say so in their
+``notes``.  The report keeps the two kinds of win/loss row apart and says
+where each one comes from.  A ``tp`` row is the bot's own exit at the
+take-profit price - it is not a settlement at all.
 """
 
 from __future__ import annotations
@@ -39,6 +44,8 @@ import json
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
+
+from .logbook import OFFICIAL_SETTLEMENT_MARKERS
 
 # ---------------------------------------------------------------- reading
 
@@ -161,6 +168,30 @@ def _is_closed(outcome: str) -> bool:
     return outcome in ("tp", "win", "loss")
 
 
+def settlement_source(row: Dict[str, str]) -> str:
+    """
+    Where the outcome of a journal row comes from.
+
+    * ``official`` - booked from Kalshi's own finalized result (the row says
+      so in its notes).
+    * ``bot``     - booked from the bot's own reading of the price at the
+      close.
+    * ``tp_exit`` - the take profit was reached; the bot's own exit, not a
+      settlement.  A row can carry an official note *and* be a tp - the exit
+      happened first, so it stays an exit.
+    * ``none``    - the row is still open or was booked as ``unknown``.
+    """
+    outcome = outcome_of(row)
+    if outcome == "tp":
+        return "tp_exit"
+    notes = str(row.get("notes", "") or "")
+    if any(marker in notes for marker in OFFICIAL_SETTLEMENT_MARKERS):
+        return "official"
+    if outcome in ("win", "loss"):
+        return "bot"
+    return "none"
+
+
 # ---------------------------------------------------------------- summary
 
 def summarize(rows: List[Dict[str, str]]) -> Dict[str, Any]:
@@ -174,6 +205,12 @@ def summarize(rows: List[Dict[str, str]]) -> Dict[str, Any]:
     by_asset: Dict[str, Dict[str, Any]] = {}
     by_direction: Dict[str, Dict[str, Any]] = {}
     by_journal: Dict[str, Dict[str, Any]] = {}
+    # Only the win/loss rows are counted here - a tp row is an exit, not a
+    # settlement, and an open row has no verdict at all.
+    by_source: Dict[str, Dict[str, Any]] = {
+        "official": {"rows": 0, "wins": 0, "losses": 0, "pnl_cents": 0.0},
+        "bot": {"rows": 0, "wins": 0, "losses": 0, "pnl_cents": 0.0},
+    }
 
     for row in rows:
         outcome = outcome_of(row)
@@ -195,6 +232,16 @@ def summarize(rows: List[Dict[str, str]]) -> Dict[str, Any]:
             if closed and pnl is not None:
                 entry["closed"] += 1
                 entry["pnl_cents"] += pnl
+
+        # Win/loss rows only: where did the verdict come from - Kalshi's
+        # official settlement or the bot's own reading of the price?
+        if outcome in ("win", "loss") and pnl is not None:
+            source = settlement_source(row)
+            entry = by_source.setdefault(
+                source, {"rows": 0, "wins": 0, "losses": 0, "pnl_cents": 0.0})
+            entry["rows"] += 1
+            entry["wins" if outcome == "win" else "losses"] += 1
+            entry["pnl_cents"] += pnl
 
         # Only when more than one journal was read (e.g. an archive next to
         # the live journal) - that is what makes the eras visible.
@@ -224,6 +271,7 @@ def summarize(rows: List[Dict[str, str]]) -> Dict[str, Any]:
         "by_asset": by_asset,
         "by_direction": by_direction,
         "by_journal": by_journal if len(by_journal) > 1 else {},
+        "by_source": by_source,
     }
 
 
@@ -304,18 +352,63 @@ def format_summary(summary: Dict[str, Any]) -> List[str]:
     _group("asset", summary["by_asset"])
     _group("direction", summary["by_direction"])
     _group("journal", summary.get("by_journal") or {})
+
+    by_source = summary.get("by_source") or {}
+    if any((entry or {}).get("rows") for entry in by_source.values()):
+        lines.append("")
+        lines.append("== By settlement source (win/loss rows) ==")
+        lines.append(f"{'SOURCE':16} {'ROWS':>6} {'WINS':>6} {'LOSSES':>7} {'P/L':>8}")
+        for key in ("official", "bot"):
+            entry = by_source.get(key) or {}
+            lines.append(
+                f"{key:16} {entry.get('rows', 0):6d} {entry.get('wins', 0):6d}"
+                f" {entry.get('losses', 0):7d} {_cents(entry.get('pnl_cents', 0.0)):>8}"
+            )
     return lines
 
 
-CAVEATS = [
-    "",
-    "== Caveats ==",
-    "- paper P/L: one contract per alert, no fees, no slippage",
-    "- 'tp' assumes the position could be closed at the take-profit price",
-    "- win/loss is the bot's own reading of the price at the close, not",
-    "  Kalshi's official settlement (crypto settles on the CF Benchmarks",
-    "  60s average, the bot watches the Pyth spot - thin rows can differ)",
-]
+def format_caveats(summary: Dict[str, Any]) -> List[str]:
+    """
+    The caveat block.
+
+    As long as no row was booked from Kalshi's official result the old
+    wording is kept: everything the bot settles itself is its own reading of
+    the price.  Once official rows are in the journal the win/loss rows are
+    explained line by line, because they no longer all come from the same
+    place.
+    """
+    lines = [
+        "",
+        "== Caveats ==",
+        "- paper P/L: one contract per alert, no fees, no slippage",
+        "- 'tp' assumes the position could be closed at the take-profit price",
+    ]
+    by_source = summary.get("by_source") or {}
+    official = by_source.get("official") or {}
+    bot = by_source.get("bot") or {}
+    official_rows = int(official.get("rows", 0) or 0)
+    bot_rows = int(bot.get("rows", 0) or 0)
+    if official_rows:
+        lines.append("- the win/loss rows come from two different places:")
+        lines.append(
+            f"  - Kalshi official settlement ({official_rows} rows): booked from"
+            " Kalshi's own finalized result"
+        )
+        lines.append(
+            f"  - the bot's own price reading at the close ({bot_rows} rows):"
+            " crypto settles on the CF Benchmarks"
+        )
+        lines.append(
+            "    60s average, the bot watches the Pyth spot - thin rows can differ"
+        )
+        lines.append(
+            "- 'tp' is the bot's own exit at the take-profit price, not a settlement"
+        )
+    else:
+        lines.append("- win/loss is the bot's own reading of the price at the close, not")
+        lines.append("  Kalshi's official settlement (crypto settles on the CF Benchmarks")
+        lines.append("  60s average, the bot watches the Pyth spot - thin rows can differ)")
+    return lines
 
 
 def build_report(
@@ -327,9 +420,10 @@ def build_report(
     if not rows:
         return "No alerts in the journal yet."
     lines = format_detail(rows, limit=limit)
-    lines += format_summary(summarize(rows))
+    summary = summarize(rows)
+    lines += format_summary(summary)
     if with_caveats:
-        lines += CAVEATS
+        lines += format_caveats(summary)
     return "\n".join(lines)
 
 
@@ -377,9 +471,21 @@ def build_telegram_report(rows: List[Dict[str, str]], detail: int = 12) -> str:
         entry = _html.escape(str(row.get("entry_ask_cents", "")))
         lines.append(f"  {stamp} {asset}/{setup} {direction} {entry}c -> {outcome} {_cents(pnl)}")
 
+    by_source = summary.get("by_source") or {}
+    official_rows = int((by_source.get("official") or {}).get("rows", 0) or 0)
+    bot_rows = int((by_source.get("bot") or {}).get("rows", 0) or 0)
+
     lines.append("")
-    lines.append("<i>Paper P/L, no fees. win/loss is the bot's own price reading, "
-                 "not Kalshi's official settlement.</i>")
+    if official_rows:
+        lines.append(
+            f"<i>Paper P/L, no fees. win/loss rows: {official_rows} from Kalshi's"
+            f" official settlement, {bot_rows} from the bot's own price reading"
+            " (not the official settlement). 'tp' is the bot's own exit, not a"
+            " settlement.</i>"
+        )
+    else:
+        lines.append("<i>Paper P/L, no fees. win/loss is the bot's own price reading, "
+                     "not Kalshi's official settlement.</i>")
     return "\n".join(lines)
 
 
@@ -398,6 +504,7 @@ def build_json(rows: List[Dict[str, str]], limit: Optional[int] = None) -> str:
                 "entry_ask_cents": _to_float(row.get("entry_ask_cents")),
                 "tp_target_cents": _to_float(row.get("tp_target_cents")),
                 "outcome": outcome_of(row),
+                "source": settlement_source(row),
                 "pnl_cents": _to_float(row.get("pnl_cents")) if _is_closed(outcome_of(row)) else None,
             }
             for row in shown

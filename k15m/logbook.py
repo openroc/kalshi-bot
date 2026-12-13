@@ -44,6 +44,23 @@ HEADERS = [
     "notes",
 ]
 
+#: Marker in the ``notes`` column of a row that was booked from Kalshi's own
+#: finalized result (the contract had expired while the bot was offline and
+#: the official settlement was fetched afterwards).
+OFFICIAL_SETTLEMENT_MARKER = "official settlement backfilled"
+
+#: Marker in the ``notes`` column of a row that was booked from Kalshi's own
+#: finalized result while the bot was running.
+OFFICIAL_RESULT_NOTE = "settled with the official Kalshi result"
+
+#: Every note text that means "this row was booked from the official Kalshi
+#: result".  Rows without one of them were settled from the bot's own reading
+#: of the price at the close.
+OFFICIAL_SETTLEMENT_MARKERS = (
+    OFFICIAL_RESULT_NOTE,
+    OFFICIAL_SETTLEMENT_MARKER,
+)
+
 
 class Logbook:
     """Append-only CSV journal with in-place updates of alert rows."""

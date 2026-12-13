@@ -847,10 +847,25 @@ What the numbers mean:
 * The hit rate counts `tp + win` over the closed trades; open trades are not
   counted as wins or losses.
 
-Caveat that the report prints as well: `win`/`loss` is the bot's *own* reading
-of the underlying price at the close, not Kalshi's official settlement. On the
-crypto series Kalshi settles against the CF Benchmarks 60 second average while
-the bot watches the Pyth spot, so thin rows can disagree with the real result.
+Where the win/loss rows come from - the report says this line by line:
+
+* A row that was booked from **Kalshi's official settlement** says so in its
+  notes (`settled with the official Kalshi result` or
+  `official settlement backfilled ...`). Kalshi's own finalized result decides
+  the row.
+* Every other win/loss row was settled from the **bot's own reading** of the
+  underlying price at the close. On the crypto series Kalshi settles against
+  the CF Benchmarks 60 second average while the bot watches the Pyth spot, so
+  thin rows can disagree with the real result.
+* `tp` is **not** a settlement: it is the bot's own exit at the take-profit
+  price.
+
+As long as no row was booked from the official result, the report keeps the
+old wording ("win/loss is the bot's own reading of the price at the close").
+Once official rows are in the journal, the caveat block and the
+`== By settlement source (win/loss rows) ==` table list the two kinds
+separately. The JSON output carries the same split per row in the `source`
+field (`official` / `bot` / `tp_exit` / `none`).
 
 ### 7.2 Checking the journal against Kalshi's official results (read-only)
 

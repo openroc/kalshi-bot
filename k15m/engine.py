@@ -36,7 +36,7 @@ from .config import Config
 from .filters import FilterInputs, evaluate_all
 from .indicators import PriceSeries, correlation, trend_from_bars
 from .kalshi import Contract, parse_contract
-from .logbook import Logbook
+from .logbook import OFFICIAL_RESULT_NOTE, OFFICIAL_SETTLEMENT_MARKER, Logbook
 from .reclaim import alert_fields, official_outcome, ticker_close_time, unsettled_rows
 from .settings_store import SETTING_ALIASES
 from .setups import EVALUATORS, MAX_PAYOUT_CENTS, Candidate, OddsHistory, SetupContext
@@ -1250,7 +1250,7 @@ class Engine:
         stamp = datetime.fromtimestamp(now).isoformat(timespec="seconds")
         notes = str(row.get("notes", "") or "").strip()
         note = (
-            f"official settlement backfilled {stamp} from Kalshi result={result} "
+            f"{OFFICIAL_SETTLEMENT_MARKER} {stamp} from Kalshi result={result} "
             "(finalized) - the bot was offline when the contract expired"
         )
         notes = f"{notes}; {note}" if notes else note
@@ -1412,7 +1412,7 @@ class Engine:
                             # The official result is booked; the price the bot
                             # read itself stays out of the settlement_price
                             # column so the two never get mixed up.
-                            note = "settled with the official Kalshi result"
+                            note = OFFICIAL_RESULT_NOTE
                             notes = str(alert.notes or "").strip()
                             updates["notes"] = f"{notes}; {note}" if notes else note
                         else:
