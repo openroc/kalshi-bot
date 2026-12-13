@@ -206,6 +206,11 @@ class Engine:
         # Alerts that expired but that Kalshi has not finalized yet: they
         # are retried until the official result shows up.
         self._claimed_pending: Dict[str, Dict[str, str]] = {}
+        # Quotes of the claimed alerts, kept in their own contract copies.
+        # They must never share an object with the live contracts: the
+        # websocket feed updates those in place, and a REST snapshot of a
+        # claimed alert would overwrite the fresh prices of a live alert.
+        self._claim_contracts: Dict[str, Contract] = {}
 
     # =================================================================
     # helpers
@@ -909,21 +914,45 @@ class Engine:
             )
         return counts
 
+    def _is_live_ticker(self, ticker: str) -> bool:
+        """
+        Is this ticker the live window of one of the assets?
+
+        The live contracts are updated in place by the websocket feed, so
+        their prices are always fresher than a REST snapshot.  Writing a
+        snapshot into one of them would overwrite those prices with older
+        ones and break the take profit of the live alerts.
+        """
+        return any(
+            live is not None and live.ticker == ticker
+            for live in self.contracts.values()
+        )
+
     async def _refresh_claim(self, ticker: str, now: float) -> None:
-        """Keep the prices of a claimed alert fresh (the take profit needs them)."""
-        contract = self._contract_by_ticker.get(ticker)
+        """
+        Keep the prices of an open alert fresh (the take profit needs them).
+
+        A claimed alert keeps its own copy of the contract, so the refresh
+        never touches a live contract.  An alert this process fired itself
+        uses the contract of its ticker, but only when that ticker is not
+        the live window of an asset - a live contract is kept up to date by
+        the websocket feed and must not be overwritten.
+        """
+        contract = self._claim_contracts.get(ticker)
         if contract is None:
-            return
+            contract = self._contract_by_ticker.get(ticker)
+            if contract is None or self._is_live_ticker(ticker):
+                return
         self._market_cache.pop(ticker, None)
         market = await self._market(ticker, now)
         if not market:
             return
         fresh = parse_contract(market, contract.series_ticker)
-        contract.yes_ask = fresh.yes_ask
-        contract.no_ask = fresh.no_ask
-        contract.yes_bid = fresh.yes_bid
-        contract.no_bid = fresh.no_bid
-        contract.last_price = fresh.last_price
+        # Only take over the prices the payload really carries.
+        for field in ("yes_bid", "yes_ask", "no_bid", "no_ask", "last_price"):
+            value = getattr(fresh, field)
+            if value is not None:
+                setattr(contract, field, value)
         contract.status = fresh.status
 
     def _resume_claim(self, row: Dict[str, str], contract: Contract, close_time: float) -> None:
@@ -937,7 +966,9 @@ class Engine:
             )
             return
         self._active[alert.key] = alert
-        self._contract_by_ticker[alert.ticker] = contract
+        # The claimed alert keeps its own copy of the contract: the live
+        # contracts belong to the websocket feed.
+        self._claim_contracts[alert.ticker] = contract
         # The alert already fired for this contract: never fire it twice.
         self._fired_at[alert.key] = alert.alerted_ts
         log.info(
@@ -1002,7 +1033,19 @@ class Engine:
         now = now if now is not None else self.clock()
         for key, alert in list(self._active.items()):
             contract = self._contract_by_ticker.get(alert.ticker)
-            if contract is None and not alert.claimed:
+            if alert.claimed:
+                # A claimed alert keeps its own copy of the contract: the
+                # REST refresh of a claimed alert must not disturb the live
+                # contracts, which the websocket feed updates in place.  When
+                # the claimed window is still the live window of its asset,
+                # the live contract is the fresher price source and is used
+                # read-only.
+                live = self.contracts.get(alert.asset)
+                if live is not None and live.ticker == alert.ticker:
+                    contract = live
+                else:
+                    contract = self._claim_contracts.get(alert.ticker)
+            elif contract is None:
                 contract = self.contracts.get(alert.asset)
             if contract is None:
                 continue
@@ -1136,6 +1179,13 @@ class Engine:
                         continue
                 alert.settled = True
                 self._active.pop(key, None)
+                # The copy of a settled claim is not needed any more - but
+                # only when no other open alert still watches the same
+                # ticker (two setups can fire on one contract).
+                if alert.claimed and not any(
+                    other.ticker == alert.ticker for other in self._active.values()
+                ):
+                    self._claim_contracts.pop(alert.ticker, None)
 
     # =================================================================
     # status

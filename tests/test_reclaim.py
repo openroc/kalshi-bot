@@ -326,6 +326,188 @@ def test_a_claimed_alert_falls_back_after_the_grace_period(tmp_path, config):
     assert "Kalshi had not finalized the market in time" in row["notes"]
 
 
+# ------------------------------------------------- quote isolation
+def _live_contract(**over):
+    """The live contract of an asset, as the websocket feed keeps it."""
+    from k15m.kalshi import Contract
+
+    contract = Contract(
+        ticker=XRP,
+        series_ticker="KXXRP15M",
+        close_time=2_500.0,
+        yes_bid=29,
+        yes_ask=30,
+        no_bid=70,
+        no_ask=71,
+        last_price=30,
+    )
+    for name, value in over.items():
+        setattr(contract, name, value)
+    return contract
+
+
+def test_the_rest_refresh_does_not_overwrite_the_live_quote(tmp_path, config):
+    """
+    A REST snapshot of a claimed alert must not touch the live contract.
+
+    The websocket feed updates the live contract in place, and a REST
+    snapshot of the claimed alert is older than that.  Writing the snapshot
+    into the live contract would overwrite fresh prices with stale ones and
+    break the take profit of the live alerts of that asset.
+    """
+    market = {
+        "ticker": XRP,
+        "status": "active",
+        "close_time": 2_500.0,
+        "yes_ask": 12,
+        "no_ask": 88,
+        "floor_strike": 0.782,
+    }
+    engine, logbook, client = _engine(tmp_path, config, {XRP: market}, [_row()])
+    live = _live_contract()
+    engine.set_contract("xrp", live)
+
+    asyncio.run(engine.claim_open_alerts(now=2_000.0))
+
+    # The claim must not replace the live contract of the ticker.
+    assert engine._contract_by_ticker.get(XRP) is live
+    # The claimed alert has its own copy of the contract.
+    assert engine._claim_contracts[XRP] is not live
+
+    # The main loop hands the live contract to the engine on every round.
+    engine.set_contract("xrp", live)
+    # The REST snapshot of the claimed alert moves.
+    client.markets[XRP] = dict(market, yes_ask=40, no_ask=60)
+    asyncio.run(engine.claim_open_alerts(now=2_100.0))
+
+    # The live contract still carries the websocket prices ...
+    assert live.yes_ask == 30
+    assert live.no_ask == 71
+    assert engine.contracts["xrp"] is live
+    # ... and the claimed alert has its own, refreshed copy.
+    assert engine._claim_contracts[XRP].yes_ask == 40
+
+
+def test_a_claimed_alert_uses_the_live_quote_for_its_take_profit(tmp_path, config):
+    """The take profit of a claimed alert is judged on the live quote."""
+    market = {
+        "ticker": XRP,
+        "status": "active",
+        "close_time": 2_500.0,
+        "yes_ask": 10,     # the REST snapshot is below the take profit
+        "no_ask": 90,
+        "floor_strike": 0.782,
+    }
+    engine, logbook, client = _engine(tmp_path, config, {XRP: market}, [_row()])
+    live = _live_contract()
+    engine.set_contract("xrp", live)
+
+    asyncio.run(engine.claim_open_alerts(now=2_000.0))
+    asyncio.run(engine.check_open_alerts(now=2_100.0))
+
+    row = _read(logbook)[0]
+    # The take profit target is 27c; only the live quote (30c) reaches it.
+    assert row["outcome"] == "tp"
+    assert row["odds_at_tp"] == "30"
+    assert float(row["pnl_cents"]) == 15.0
+
+
+def test_a_claimed_alert_of_an_old_window_uses_its_own_copy(tmp_path, config):
+    """A claimed alert of an earlier window is judged on its own copy."""
+    market = {
+        "ticker": XRP,
+        "status": "active",
+        "close_time": 2_500.0,
+        "yes_ask": 12,
+        "no_ask": 88,
+        "floor_strike": 0.782,
+    }
+    engine, logbook, client = _engine(tmp_path, config, {XRP: market}, [_row()])
+    # The asset has rolled over to the next window.
+    from k15m.kalshi import Contract
+
+    live = Contract(
+        ticker="KXXRP15M-26DEC122300-15",
+        series_ticker="KXXRP15M",
+        close_time=9_000.0,
+        yes_ask=55,
+        no_ask=45,
+    )
+    engine.set_contract("xrp", live)
+
+    asyncio.run(engine.claim_open_alerts(now=2_000.0))
+    client.markets[XRP] = dict(market, yes_ask=40)
+    asyncio.run(engine.claim_open_alerts(now=2_100.0))
+    asyncio.run(engine.check_open_alerts(now=2_200.0))
+
+    row = _read(logbook)[0]
+    # The copy of the claimed alert reached the take profit target (27c) ...
+    assert row["outcome"] == "tp"
+    assert row["odds_at_tp"] == "40"
+    # ... and the live contract of the next window was not used nor touched.
+    assert live.yes_ask == 55
+
+
+def test_the_refresh_does_not_touch_the_quotes_of_a_live_alert(tmp_path, config):
+    """
+    The journal row of an alert this process fired is open as well.
+
+    The periodic claim refresh walks over those rows too, and it must not
+    write the REST snapshot into the live contract: the websocket feed keeps
+    that object up to date, and the take profit of the live alert is judged
+    on those quotes.
+    """
+    market = {
+        "ticker": XRP,
+        "status": "active",
+        "close_time": 2_500.0,
+        "yes_ask": 40,
+        "no_ask": 60,
+        "floor_strike": 0.782,
+    }
+    engine, logbook, client = _engine(tmp_path, config, {XRP: market}, [_row()])
+    live = _live_contract()
+    engine.set_contract("xrp", live)
+
+    # The alert this process fired (not re-adopted from the journal).
+    from k15m.engine import ActiveAlert
+    from k15m.reclaim import alert_fields
+
+    fields = alert_fields(_read(logbook)[0], 2_500.0)
+    engine._active[fields["key"]] = ActiveAlert(claimed=False, **fields)
+
+    asyncio.run(engine.claim_open_alerts(now=2_000.0))
+
+    # The live contract still carries the websocket quotes.
+    assert live.yes_ask == 30
+    assert live.no_ask == 71
+    assert engine.contracts["xrp"] is live
+
+
+def test_the_refresh_keeps_the_quotes_the_payload_does_not_carry(tmp_path, config):
+    """A payload without a quote must not wipe the quote we already had."""
+    market = {
+        "ticker": XRP,
+        "status": "active",
+        "close_time": 2_500.0,
+        "yes_bid": 11,
+        "yes_ask": 12,
+        "no_ask": 88,
+        "floor_strike": 0.782,
+    }
+    engine, logbook, client = _engine(tmp_path, config, {XRP: market}, [_row()])
+
+    asyncio.run(engine.claim_open_alerts(now=2_000.0))
+    assert engine._claim_contracts[XRP].yes_bid == 11
+
+    # A quote of zero means "no market here", not "a bid of nothing".
+    client.markets[XRP] = dict(market, yes_bid=0, yes_ask=40)
+    asyncio.run(engine.claim_open_alerts(now=2_100.0))
+
+    assert engine._claim_contracts[XRP].yes_bid == 11
+    assert engine._claim_contracts[XRP].yes_ask == 40
+
+
 def test_a_claimed_alert_does_not_take_the_wrong_contract(tmp_path, config):
     """A claimed alert of an old window must not be settled with today's contract."""
     from k15m.kalshi import Contract
