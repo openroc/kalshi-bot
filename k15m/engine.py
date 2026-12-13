@@ -646,8 +646,9 @@ class Engine:
         """
         Send a Telegram message when a feed disconnects or goes stale.
 
-        One message per state change (plus a 10 minute re-notification), so a
-        long outage does not flood the chat.
+        One message per state change (plus a re-notification after
+        ``health.re_notify_s`` seconds), so a long outage does not flood
+        the chat.
 
         Both sides are watched, because both can stop every alert: the price
         feed (Pyth) and the market feed (Kalshi).  The message always names
@@ -710,6 +711,22 @@ class Engine:
                 self._contract_missing_since.pop(asset, None)
                 self._health_state.pop(f"kalshi:{asset}", None)
 
+    def _health_re_notify_s(self) -> float:
+        """
+        How often an unchanged health problem is repeated (0 = only once).
+
+        The first message of an outage always goes out immediately.  After
+        that the same problem is repeated with this interval, so a feed
+        that is dead for days does not turn into a message every ten
+        minutes.  ``0`` means "once per outage": the next message only
+        comes when the problem changes or when it goes away.
+        """
+        raw = self.config.get("health.re_notify_s", 600)
+        try:
+            return max(0.0, float(raw))
+        except (TypeError, ValueError):
+            return 600.0
+
     async def _health_send(
         self,
         key: str,
@@ -733,13 +750,17 @@ class Engine:
         problem_kind = kind or problem
         previous = self._health_state.get(key)
         last_sent = self._health_last.get(key, 0.0)
-        if previous == problem_kind and (now - last_sent) < 600:
-            return
+        repeat = previous == problem_kind
+        if repeat:
+            interval = self._health_re_notify_s()
+            if interval <= 0 or (now - last_sent) < interval:
+                return
         self._health_state[key] = problem_kind
         self._health_last[key] = now
+        again = " (still down)" if repeat else ""
         await self._send(
             f"⚠️ <b>Health alert</b> - {self.asset_label(asset)} feed problem: {problem}. "
-            f"Alerts for this asset are paused until data resumes."
+            f"Alerts for this asset are paused until data resumes.{again}"
         )
 
     # =================================================================

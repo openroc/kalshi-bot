@@ -127,7 +127,8 @@ def test_stale_feed_does_not_health_alert_every_tick(tmp_path, config):
 
 
 def test_health_alert_is_repeated_after_the_repeat_window(tmp_path, config):
-    """A long outage must be re-announced, but only every 10 minutes."""
+    """A long outage must be re-announced, but only after the window."""
+    config.raw.setdefault("health", {})["re_notify_s"] = 600
     engine, tg = _engine(tmp_path, config)
     engine.feeds = {"gold": FakeFeed(age=13_465)}
 
@@ -137,6 +138,69 @@ def test_health_alert_is_repeated_after_the_repeat_window(tmp_path, config):
 
     asyncio.run(engine.check_health(2_000.0 + 601))
     assert len([m for m in tg.messages if "no price update" in m]) == 2
+
+
+def test_the_repeat_window_is_configurable(tmp_path, config):
+    """
+    A feed that is dead for days must not write a message every ten minutes.
+
+    The shipped config uses six hours; the test pins a short window so it
+    does not depend on the shipped value.
+    """
+    config.raw.setdefault("health", {})["re_notify_s"] = 3600
+    engine, tg = _engine(tmp_path, config)
+    engine.feeds = {"gold": FakeFeed(age=13_465)}
+
+    asyncio.run(engine.check_health(2_000.0))
+    asyncio.run(engine.check_health(2_000.0 + 3_599))
+    assert len([m for m in tg.messages if "no price update" in m]) == 1
+
+    asyncio.run(engine.check_health(2_000.0 + 3_601))
+    assert len([m for m in tg.messages if "no price update" in m]) == 2
+
+
+def test_zero_repeat_window_says_it_once_per_outage(tmp_path, config):
+    """``re_notify_s: 0`` means one message per outage, nothing more."""
+    config.raw.setdefault("health", {})["re_notify_s"] = 0
+    engine, tg = _engine(tmp_path, config)
+    engine.feeds = {"gold": FakeFeed(age=13_465)}
+
+    for offset in range(5):
+        engine.feeds["gold"].age = 13_465 + offset
+        asyncio.run(engine.check_health(2_000.0 + offset))
+    assert len([m for m in tg.messages if "no price update" in m]) == 1
+
+    # A day later - still the same problem, still quiet.
+    asyncio.run(engine.check_health(2_000.0 + 86_400))
+    assert len([m for m in tg.messages if "no price update" in m]) == 1
+
+    # The feed recovers and dies again: a new outage is announced.
+    engine.feeds["gold"].age = None
+    asyncio.run(engine.check_health(2_000.0 + 86_401))
+    engine.feeds["gold"].age = 13_465
+    asyncio.run(engine.check_health(2_000.0 + 86_402))
+    assert len([m for m in tg.messages if "no price update" in m]) == 2
+
+
+def test_a_repeated_health_alert_says_it_is_still_down(tmp_path, config):
+    """The user has to be able to tell a repeat from a new incident."""
+    config.raw.setdefault("health", {})["re_notify_s"] = 600
+    engine, tg = _engine(tmp_path, config)
+    engine.feeds = {"gold": FakeFeed(age=13_465)}
+
+    asyncio.run(engine.check_health(2_000.0))
+    asyncio.run(engine.check_health(2_000.0 + 601))
+
+    stale = [m for m in tg.messages if "no price update" in m]
+    assert len(stale) == 2
+    assert "still down" not in stale[0]
+    assert "still down" in stale[1]
+
+
+def test_the_shipped_config_uses_a_quiet_health_window(config):
+    """The shipped config must not repeat a dead feed every ten minutes."""
+    health = config.get("health", {}) or {}
+    assert int(health.get("re_notify_s", 600)) >= 3600
 
 
 # ------------------------------------------------------------------ kalshi

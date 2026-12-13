@@ -106,6 +106,17 @@ risk:
   min_contract_volume: 0
 
 # ---------------------------------------------------------------------
+# Health messages (a dead price feed, a market feed without a contract).
+# The first message of an outage always goes out immediately; after that
+# the same problem is repeated with this interval.  A feed that is dead
+# for days (the Pyth metal feeds, a series without an open window) used
+# to write a message every ten minutes - about 600 a day for two assets.
+# 21600 s = 6 h;  0 = one message per outage, nothing more.
+# ---------------------------------------------------------------------
+health:
+  re_notify_s: 21600
+
+# ---------------------------------------------------------------------
 # Trading session windows (UTC).  Outside these windows the bot stays
 # silent so you never get a "false" alert from a dead/closed market.
 # Kalshi's 15-minute metals contracts print essentially around the clock,

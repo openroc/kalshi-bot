@@ -53,6 +53,8 @@ per contract, an open exposure cap - both off by default, see 4); a Telegram
 health message when a feed
 disconnects or goes stale — naming the cause (missing key, timeout, …) on both
 sides (price feed *and* market feed), since either one stops every alert;
+the message is sent once per outage and repeated every 6 h while it lasts
+(`health.re_notify_s`);
 trading-hours gating so you never get a false alert from a closed market.
 
 **Exit reminder:** if a setup carries a stop level, the bot tells you when
@@ -735,6 +737,7 @@ default).
 | `<asset>.setups.<setup>.directions` | Optional whitelist of the trade directions a setup may use, e.g. `directions: ["NO"]`. Without the key both sides fire; an empty list trades neither side (see 4). |
 | `<asset>.setups.momentum.min_ask_cents` | Entry floor for the scalp. The shipped config uses `12`: the recorded entries below 12¢ never reached their +12¢ target (in-sample, see 4). |
 | `risk.max_alerts_per_window` / `risk.alert_window_s` | Cap on the alerts per window across **all** assets (`2` per `900` s in the shipped config, `0` = no cap). The windows are aligned to the contract quarters. The counter is per machine, not global (see 4). |
+| `health.re_notify_s` | How often an unchanged feed problem is repeated. The **first** message of an outage always goes out; after that the same problem is repeated with this interval (`21600` s = 6 h in the shipped config, `0` = one message per outage and nothing more). The old hard-coded 600 s meant ~600 messages a day for the two permanently dead metal feeds. |
 | `risk.one_setup_per_contract` | `true` lets only the first setup keep a contract, so two setups (or two opposite sides) cannot advise on the same contract. `false` in the shipped config (see 4). |
 | `risk.max_open_exposure_cents` | Cap on the open exposure of one asset, in cents - the sum of the entry prices of its alerts that are still open. `0` = no cap; the first alert of an asset always goes through. Per machine (see 4). |
 | `<asset>.setups.<setup>.stop_loss_cents` | Distance from the entry price, in cents, at which the bot sends the **exit reminder**. `0`/absent = no reminder. The bot never closes anything (see 4). |
