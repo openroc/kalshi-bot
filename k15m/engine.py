@@ -530,15 +530,25 @@ class Engine:
             return contract.yes_bid
         return contract.no_bid
 
-    async def _check_stop_advisory(self, alert: ActiveAlert, contract: Contract) -> None:
+    async def _check_stop_advisory(
+        self,
+        alert: ActiveAlert,
+        contract: Contract,
+        now: Optional[float] = None,
+    ) -> None:
         """
         Send the exit advice when the position lost too much.
 
         The bot never trades: this is a reminder, nothing else.  It is sent
         once per alert and it is not written to the journal - the journal
         format stays what it is.
+
+        An expired contract is left alone: Kalshi settles it on its own,
+        so there is nothing left to close and the advice would be late.
         """
         if alert.stop_warned or alert.tp_hit or alert.settled:
+            return
+        if now is not None and alert.close_time and now >= alert.close_time:
             return
         threshold = self._stop_threshold(alert)
         if threshold is None:
@@ -1305,8 +1315,10 @@ class Engine:
             # The bot does not trade, so this is a reminder and nothing
             # else.  It is sent once per alert and never journalled.  It
             # runs after the take profit on purpose: a contract that just
-            # hit its target is a winner, not a position to close.
-            await self._check_stop_advisory(alert, contract)
+            # hit its target is a winner, not a position to close.  It
+            # stops at the close time: an expired contract is settled by
+            # Kalshi and there is nothing left to close.
+            await self._check_stop_advisory(alert, contract, now)
 
             # ---- settlement -------------------------------------------
             if now >= alert.close_time and not alert.settled:

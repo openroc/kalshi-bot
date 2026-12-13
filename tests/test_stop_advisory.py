@@ -201,6 +201,21 @@ def test_a_settled_alert_is_not_advised(config, tmp_path):
     assert engine.telegram.messages == []
 
 
+def test_an_expired_contract_is_not_advised(config, tmp_path):
+    """
+    Once the contract is over, Kalshi settles it and there is nothing to close.
+
+    The reminder is checked before the settlement, so without this rule the
+    bot would say "consider closing" about a contract that has just expired.
+    """
+    _dip_setup(config)
+    engine = _engine(config, tmp_path)
+    _alert(engine)
+    # The contract closes at 1900 - the bid sits at the stop level of 10c.
+    asyncio.run(engine.check_open_alerts(1900.0))
+    assert not any("EXIT ADVISORY" in text for text in engine.telegram.messages)
+
+
 # ---------------------------------------------------------- the stop level
 def test_the_stop_level_is_read_from_the_config_on_every_check(config, tmp_path):
     """A config change is picked up without a restart."""

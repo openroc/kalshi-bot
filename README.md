@@ -529,6 +529,10 @@ The rules that matter:
   reminded about a second time.
 * **A take profit wins.** The reminder is checked after the take profit,
   so a contract that just hit its target is never also told to close.
+* **An expired contract is skipped.** After the close time Kalshi settles
+  the contract itself - there is nothing left to close, so the bot stays
+  quiet instead of saying "consider closing" about a contract that is
+  already over.
 * **Nothing is written to the journal.** The CSV keeps its 21 columns; the
   reminder is a message, not a row.
 
@@ -616,16 +620,27 @@ days**. Below that line the numbers are printed but marked
 .\.venv\Scripts\python.exe scripts\setup_stats.py logs\alerts.csv
 ```
 
-Over the combined journal of both machines the tool says:
+Over the combined journal of both machines (Windows live + archive, mac13
+live + archive, mac13 as the reference) the tool says:
 
 | setup | n | closed | win% | break-even | P/L | days | verdict |
 |---|---|---|---|---|---|---|---|
-| dip | 6 | 6 | 33.3 % | 55.2 % | −22¢ | 2 | too small |
-| fade | 78 | 77 | 20.8 % | 42.3 % | −431¢ | 2 | too small |
-| momentum | 18 | 18 | 55.6 % | 36.8 % | +64¢ | 2 | too small |
+| dip | 10 | 10 | 20.0 % | 54.9 % | −58¢ | 3 | too small |
+| fade | 97 | 97 | 24.7 % | 43.1 % | −470¢ | 3 | **sample ok** |
+| momentum | 23 | 23 | 65.2 % | 38.2 % | +114¢ | 3 | too small |
 
-Fade clears the count but not the days: the journal covers two trading days
-so far. See 7.7 for the full output and for how to combine two machines.
+The fade is the only setup that reaches the sample gate (97 closed alerts
+over 3 trading days) - and it sits far below its break-even rate, which is
+the same conclusion the official-settlement review reached (see 4). The
+momentum is well above its break-even rate, but with 23 closed alerts it is
+still under the gate, so it is a hint, not a result.
+
+**The day count depends on the journals you combine.** The same tool over
+the two live journals plus the mac13 archive only (without the two Windows
+archive files) reports 102 alerts over **2** trading days, and then every
+setup is "too small - do not tune". The number of days is a property of
+the files you feed in, not of the setup - so quote the files with the
+numbers. See 7.7 for the full output.
 
 ---
 
@@ -1010,23 +1025,28 @@ the same signal a second apart quote slightly different prices, and that is
 the same alert. `--reference` names the journal that wins when the same
 alert shows up twice; use the mac13 journal as the reference.
 
-Over the combined journal of both machines (Windows live + mac13 live +
-mac13 archive, mac13 as the reference) the tool reports **102 alerts over
-2 trading days**, 39 duplicate rows dropped:
+Over the combined journal of both machines (Windows live + the two Windows
+archive files, mac13 live + mac13 archive, mac13 as the reference) the tool
+reports **130 alerts over 3 trading days**, 87 duplicate rows dropped:
 
 ```text
 SETUP               n closed   win% breakeven      P/L      EV        entry days  VERDICT
-dip                 6      6  33.3%     55.2%   -22.0c   -3.7c       5c-15c    2  too small - do not tune
-fade               78     77  20.8%     42.3%  -431.0c   -5.6c       5c-15c    2  too small - do not tune
-momentum           18     18  55.6%     36.8%   +64.0c   +3.6c       3c-38c    2  too small - do not tune
+dip                10     10  20.0%     54.9%   -58.0c   -5.8c       4c-15c    3  too small - do not tune
+fade               97     97  24.7%     43.1%  -470.0c   -4.8c       5c-15c    3  sample ok
+momentum           23     23  65.2%     38.2%  +114.0c   +5.0c       3c-98c    3  too small - do not tune
 ```
 
-Read it as a description of the past, not as a verdict on the setups: with
-two trading days in the journal, none of these setups has reached the
-sample gate yet, and the numbers should not be used to move a threshold.
-The momentum line is the reason it is worth keeping - it is the only setup
-above its break-even rate - but at 18 closed alerts over two days that is a
-hint, not an edge.
+Read it as a description of the past, not as a verdict on the setups. The
+fade is the only setup that clears the gate - 97 closed alerts over 3
+trading days - and it is far below its break-even rate: that is a result,
+and it is the same one the official-settlement review reached (see 4). The
+momentum is above its break-even rate, but at 23 closed alerts it is still
+under the gate, so it stays a hint.
+
+**The day count follows the files you feed in.** Over the two live journals
+plus the mac13 archive only - without the two Windows archive files - the
+same tool reports 102 alerts over **2** trading days, and then every setup
+is "too small - do not tune". Quote the journals with the numbers.
 
 The break-even rate is the win rate the setup needs to make the recorded
 average win pay for the recorded average loss
