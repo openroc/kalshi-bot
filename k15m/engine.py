@@ -49,6 +49,12 @@ SETUP_LABELS = {
     "fade": "Setup C - Overreaction Fade",
 }
 
+# How long a claimed alert waits for Kalshi to finalize its market before
+# the bot settles it with its own reading of the price (and says so in the
+# journal notes).  Kalshi finalizes a 15 minute contract within a couple of
+# minutes, so the grace period is only a safety net.
+CLAIM_OFFICIAL_GRACE_S = 600.0
+
 # Feed errors that will NOT fix themselves: a missing API key or a feed
 # the key is not entitled to.  Everything else (a websocket that was
 # rate limited while nine feeds connect at once, a timeout, a dropped
@@ -1033,10 +1039,14 @@ class Engine:
             # ---- settlement -------------------------------------------
             if now >= alert.close_time and not alert.settled:
                 # A claimed alert (re-adopted from the journal) is settled
-                # with the official Kalshi result when it is available, so
-                # the outcome of a bot that was offline matches the one of
-                # a bot that watched the contract to the end.
+                # with the official Kalshi result, so the outcome of a bot
+                # that was offline matches the one of a bot that watched the
+                # contract to the end.  While Kalshi has not finalized the
+                # market yet, nothing is written: the row stays open and is
+                # retried (only after a long grace period does the bot fall
+                # back to its own reading, and it says so in the notes).
                 official = None
+                official_pending = False
                 if alert.claimed and self.kalshi_client is not None:
                     market = await self._market(alert.ticker, now)
                     if market:
@@ -1044,6 +1054,19 @@ class Engine:
                         result = str(market.get("result", "") or "").lower()
                         if status == "finalized" and result in ("yes", "no"):
                             official = official_outcome(result, alert.direction, alert.entry_ask)
+                    if official is None:
+                        waited = now - alert.close_time
+                        if waited < CLAIM_OFFICIAL_GRACE_S:
+                            official_pending = True
+                        else:
+                            log.warning(
+                                "Kalshi has not finalized %s after %.0f min - settling it "
+                                "with the bot's own price",
+                                alert.ticker, waited / 60.0,
+                            )
+                if official_pending:
+                    # Not finalized yet: keep the alert open and try again.
+                    continue
                 series = self.series.get(alert.asset)
                 settlement_price = None
                 if series:
@@ -1089,6 +1112,13 @@ class Engine:
                             updates["notes"] = f"{notes}; {note}" if notes else note
                         else:
                             updates["settlement_price"] = settlement_price
+                            if alert.claimed:
+                                note = (
+                                    "settled with the bot's own price - Kalshi had not "
+                                    "finalized the market in time"
+                                )
+                                notes = str(alert.notes or "").strip()
+                                updates["notes"] = f"{notes}; {note}" if notes else note
                         self.logbook.update_alert(
                             {
                                 "ticker": alert.ticker,

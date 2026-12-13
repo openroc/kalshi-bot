@@ -1,14 +1,26 @@
 """
-One-off: let the new restart-recovery code settle the alerts that the
-Windows bot left open, using the official Kalshi result.
+Settle the alerts a restart left open in the journal, without restarting
+the bot.
+
+The bot does this by itself on startup (and once a minute); this script is
+for the case where you do not want to restart it right now, or for a
+journal that is not the live one (an archive file, for instance).
 
 Read-only towards Kalshi (GET /markets/{ticker}); the journal is backed up
 before anything is written.
+
+    python scripts/claim_open_alerts_once.py
+    python scripts/claim_open_alerts_once.py --logbook logs/archive/alerts-legacy.csv
+
+Caution: the bot rewrites the whole journal file when it books an outcome,
+so running this while the bot appends to the same file can lose a row that
+is appended in between.  The script checks the row count afterwards and
+says so when something went missing.
 """
 
+import argparse
 import asyncio
 import csv
-import os
 import shutil
 import sys
 import time
@@ -38,7 +50,6 @@ from k15m.kalshi import KalshiClient  # noqa: E402
 from k15m.logbook import Logbook  # noqa: E402
 from k15m.reclaim import unsettled_rows  # noqa: E402
 
-JOURNAL = REPO / "logs" / "alerts.csv"
 BACKUPS = REPO / "logs" / "backups"
 
 
@@ -47,9 +58,10 @@ def rows_of(path):
         return list(csv.DictReader(fh))
 
 
-async def main():
+async def main(journal: Path):
     config = Config.load(str(REPO / "config.yaml"), settings=None)
-    open_rows = unsettled_rows(JOURNAL)
+    open_rows = unsettled_rows(journal)
+    print(f"journal: {journal}")
     print(f"open rows before: {len(open_rows)}")
     for row in open_rows:
         print(f"  {row.get('alert_ts_iso','')} {row.get('asset')}/{row.get('setup')} "
@@ -57,19 +69,19 @@ async def main():
 
     BACKUPS.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    backup = BACKUPS / f"alerts-before-claim-{stamp}.csv"
-    shutil.copy2(JOURNAL, backup)
+    backup = BACKUPS / f"{journal.stem}-before-claim-{stamp}.csv"
+    shutil.copy2(journal, backup)
     print(f"backup: {backup} ({backup.stat().st_size} bytes)")
 
-    before = rows_of(JOURNAL)
-    logbook = Logbook(JOURNAL)
+    before = rows_of(journal)
+    logbook = Logbook(journal)
     async with aiohttp.ClientSession() as session:
         client = KalshiClient(config.section("kalshi"), session)
         engine = Engine(config=config, logbook=logbook, kalshi_client=client)
         counts = await engine.claim_open_alerts(now=time.time())
         print("claim:", counts)
 
-    after = rows_of(JOURNAL)
+    after = rows_of(journal)
     print(f"rows before: {len(before)}  after: {len(after)}")
     missing = [r["ticker"] for r in before if r["ticker"] not in {a["ticker"] for a in after}]
     if missing:
@@ -81,4 +93,9 @@ async def main():
             print(f"    notes: {row['notes']}")
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--logbook", default=str(REPO / "logs" / "alerts.csv"),
+                        help="the journal to repair (default: logs/alerts.csv)")
+    args = parser.parse_args()
+    asyncio.run(main(Path(args.logbook)))

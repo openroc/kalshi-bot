@@ -259,6 +259,73 @@ def test_a_claimed_alert_settles_with_the_official_result(tmp_path, config):
     assert engine._active == {}
 
 
+def test_a_claimed_alert_waits_for_the_official_result(tmp_path, config):
+    """A claimed alert is not settled with the bot's own price while Kalshi
+    has not finalized the market yet."""
+    market = {
+        "ticker": XRP,
+        "status": "active",
+        "close_time": 2_500.0,
+        "yes_ask": 12,
+        "no_ask": 88,
+    }
+    engine, logbook, client = _engine(tmp_path, config, {XRP: market}, [_row()])
+    asyncio.run(engine.claim_open_alerts(now=2_000.0))
+
+    # The contract ends, but Kalshi has not finalized it yet.
+    client.markets[XRP] = dict(market, status="closed", close_time=2_500.0)
+    asyncio.run(engine.check_open_alerts(now=2_600.0))
+
+    row = _read(logbook)[0]
+    assert row["outcome"] == ""
+    assert row["pnl_cents"] == ""
+    assert row["settlement_price"] == ""
+    # The alert is still under watch and gets another try.
+    assert len(engine._active) == 1
+
+    # Kalshi finalizes it -> the official result is booked.
+    client.markets[XRP] = dict(market, status="finalized", result="no")
+    asyncio.run(engine.check_open_alerts(now=2_700.0))
+    row = _read(logbook)[0]
+    assert row["outcome"] == "loss"
+    assert row["pnl_cents"] == "-12.0"
+    assert row["settlement_price"] == ""
+    assert engine._active == {}
+
+
+def test_a_claimed_alert_falls_back_after_the_grace_period(tmp_path, config):
+    """When Kalshi never finalizes the market, the alert is settled with the
+    bot's own price - and the journal says so."""
+    from k15m.indicators import PriceSeries
+
+    market = {
+        "ticker": XRP,
+        "status": "active",
+        "close_time": 2_500.0,
+        "yes_ask": 12,
+        "no_ask": 88,
+    }
+    engine, logbook, client = _engine(tmp_path, config, {XRP: market}, [_row()])
+    asyncio.run(engine.claim_open_alerts(now=2_000.0))
+
+    series = PriceSeries()
+    series.add(2_490.0, 0.5)     # below the target 0.782 -> the YES side loses
+    engine.series["xrp"] = series
+    client.markets[XRP] = dict(market, status="closed", close_time=2_500.0)
+
+    # Still inside the grace period: nothing is written.
+    asyncio.run(engine.check_open_alerts(now=2_600.0))
+    assert _read(logbook)[0]["outcome"] == ""
+
+    # The grace period is over: the bot settles it with its own price.
+    asyncio.run(engine.check_open_alerts(now=3_200.0))
+    row = _read(logbook)[0]
+    assert row["outcome"] == "loss"
+    assert row["pnl_cents"] == "-12.0"
+    assert row["settlement_price"] == "0.5"
+    assert "Kalshi had not finalized the market in time" in row["notes"]
+
+
 def test_a_claimed_alert_does_not_take_the_wrong_contract(tmp_path, config):
     """A claimed alert of an old window must not be settled with today's contract."""
     from k15m.kalshi import Contract
