@@ -142,10 +142,14 @@ assets:
         # Take profit for the dip, in cents on top of the entry price.
         # A dip contract spikes for a moment and then collapses back
         # towards zero, so the profit has to be taken during the spike
-        # instead of waiting for the settlement.  5c was the best of
-        # 3..10c on the recorded dip alerts (see scripts/tune_dip_tp.py);
-        # 0 means "hold to expiry" and keeps the old behaviour.
-        take_profit_cents: 5
+        # instead of waiting for the settlement.
+        # 10c: the recorded dip alerts entered at 11-15c and all three
+        # settled NO, so holding to expiry paid -40c.  Replaying the real
+        # price paths (scripts/tune_dip_tp.py) gives -5c at a 5c take
+        # profit and +5c at 10c; the two bounces peaked 13-14c above their
+        # entry, so 10c keeps a few cents of slack.  0 means "hold to
+        # expiry" and keeps the old behaviour.
+        take_profit_cents: 10
 
       # Setup B -- Momentum Scalp
       momentum:
@@ -165,6 +169,10 @@ assets:
       # Setup C -- Overreaction Fade
       fade:
         enabled: true
+        # Trade the NO side only: on the recorded fades the YES
+        # side was the losing half (39 alerts, -281c); the NO side
+        # was -85c over 23 alerts.
+        directions: ["NO"]
         min_minutes_left: 10         # only early in the window
         spike_pct: 0.05              # price must be this far past the target
         extreme_cents: 88            # YES >= 88c  (or <= 12c) == overreaction
@@ -206,10 +214,14 @@ assets:
         # Take profit for the dip, in cents on top of the entry price.
         # A dip contract spikes for a moment and then collapses back
         # towards zero, so the profit has to be taken during the spike
-        # instead of waiting for the settlement.  5c was the best of
-        # 3..10c on the recorded dip alerts (see scripts/tune_dip_tp.py);
-        # 0 means "hold to expiry" and keeps the old behaviour.
-        take_profit_cents: 5
+        # instead of waiting for the settlement.
+        # 10c: the recorded dip alerts entered at 11-15c and all three
+        # settled NO, so holding to expiry paid -40c.  Replaying the real
+        # price paths (scripts/tune_dip_tp.py) gives -5c at a 5c take
+        # profit and +5c at 10c; the two bounces peaked 13-14c above their
+        # entry, so 10c keeps a few cents of slack.  0 means "hold to
+        # expiry" and keeps the old behaviour.
+        take_profit_cents: 10
 
       momentum:
         enabled: true
@@ -226,6 +238,10 @@ assets:
 
       fade:
         enabled: true
+        # Trade the NO side only: on the recorded fades the YES
+        # side was the losing half (39 alerts, -281c); the NO side
+        # was -85c over 23 alerts.
+        directions: ["NO"]
         min_minutes_left: 10
         spike_pct: 0.05              # price must be this far past the target
         extreme_cents: 88            # YES >= 88c  (or <= 12c) == overreaction
@@ -289,10 +305,14 @@ assets:
         # Take profit for the dip, in cents on top of the entry price.
         # A dip contract spikes for a moment and then collapses back
         # towards zero, so the profit has to be taken during the spike
-        # instead of waiting for the settlement.  5c was the best of
-        # 3..10c on the recorded dip alerts (see scripts/tune_dip_tp.py);
-        # 0 means "hold to expiry" and keeps the old behaviour.
-        take_profit_cents: 5
+        # instead of waiting for the settlement.
+        # 10c: the recorded dip alerts entered at 11-15c and all three
+        # settled NO, so holding to expiry paid -40c.  Replaying the real
+        # price paths (scripts/tune_dip_tp.py) gives -5c at a 5c take
+        # profit and +5c at 10c; the two bounces peaked 13-14c above their
+        # entry, so 10c keeps a few cents of slack.  0 means "hold to
+        # expiry" and keeps the old behaviour.
+        take_profit_cents: 10
 
       momentum:
         enabled: true
@@ -308,7 +328,9 @@ assets:
         max_entry_cents: 40
 
       fade:
-        enabled: true
+        # Switched off on purpose: every recorded fade on this
+        # asset was a loss (xrp 0/9, sol 0/8, btc 0/6 hits).
+        enabled: false
         min_minutes_left: 10
         spike_pct: 0.05              # price must be this far past the target
         extreme_cents: 88            # YES >= 88c  (or <= 12c) == overreaction
@@ -348,10 +370,14 @@ assets:
         # Take profit for the dip, in cents on top of the entry price.
         # A dip contract spikes for a moment and then collapses back
         # towards zero, so the profit has to be taken during the spike
-        # instead of waiting for the settlement.  5c was the best of
-        # 3..10c on the recorded dip alerts (see scripts/tune_dip_tp.py);
-        # 0 means "hold to expiry" and keeps the old behaviour.
-        take_profit_cents: 5
+        # instead of waiting for the settlement.
+        # 10c: the recorded dip alerts entered at 11-15c and all three
+        # settled NO, so holding to expiry paid -40c.  Replaying the real
+        # price paths (scripts/tune_dip_tp.py) gives -5c at a 5c take
+        # profit and +5c at 10c; the two bounces peaked 13-14c above their
+        # entry, so 10c keeps a few cents of slack.  0 means "hold to
+        # expiry" and keeps the old behaviour.
+        take_profit_cents: 10
 
       momentum:
         enabled: true
@@ -368,6 +394,10 @@ assets:
 
       fade:
         enabled: true
+        # Trade the NO side only: on the recorded fades the YES
+        # side was the losing half (39 alerts, -281c); the NO side
+        # was -85c over 23 alerts.
+        directions: ["NO"]
         min_minutes_left: 10
         spike_pct: 0.05              # price must be this far past the target
         extreme_cents: 88            # YES >= 88c  (or <= 12c) == overreaction
@@ -407,10 +437,14 @@ assets:
         # Take profit for the dip, in cents on top of the entry price.
         # A dip contract spikes for a moment and then collapses back
         # towards zero, so the profit has to be taken during the spike
-        # instead of waiting for the settlement.  5c was the best of
-        # 3..10c on the recorded dip alerts (see scripts/tune_dip_tp.py);
-        # 0 means "hold to expiry" and keeps the old behaviour.
-        take_profit_cents: 5
+        # instead of waiting for the settlement.
+        # 10c: the recorded dip alerts entered at 11-15c and all three
+        # settled NO, so holding to expiry paid -40c.  Replaying the real
+        # price paths (scripts/tune_dip_tp.py) gives -5c at a 5c take
+        # profit and +5c at 10c; the two bounces peaked 13-14c above their
+        # entry, so 10c keeps a few cents of slack.  0 means "hold to
+        # expiry" and keeps the old behaviour.
+        take_profit_cents: 10
 
       momentum:
         enabled: true
@@ -426,7 +460,9 @@ assets:
         max_entry_cents: 40
 
       fade:
-        enabled: true
+        # Switched off on purpose: every recorded fade on this
+        # asset was a loss (xrp 0/9, sol 0/8, btc 0/6 hits).
+        enabled: false
         min_minutes_left: 10
         spike_pct: 0.05              # price must be this far past the target
         extreme_cents: 88            # YES >= 88c  (or <= 12c) == overreaction
@@ -466,10 +502,14 @@ assets:
         # Take profit for the dip, in cents on top of the entry price.
         # A dip contract spikes for a moment and then collapses back
         # towards zero, so the profit has to be taken during the spike
-        # instead of waiting for the settlement.  5c was the best of
-        # 3..10c on the recorded dip alerts (see scripts/tune_dip_tp.py);
-        # 0 means "hold to expiry" and keeps the old behaviour.
-        take_profit_cents: 5
+        # instead of waiting for the settlement.
+        # 10c: the recorded dip alerts entered at 11-15c and all three
+        # settled NO, so holding to expiry paid -40c.  Replaying the real
+        # price paths (scripts/tune_dip_tp.py) gives -5c at a 5c take
+        # profit and +5c at 10c; the two bounces peaked 13-14c above their
+        # entry, so 10c keeps a few cents of slack.  0 means "hold to
+        # expiry" and keeps the old behaviour.
+        take_profit_cents: 10
 
       momentum:
         enabled: true
@@ -485,7 +525,9 @@ assets:
         max_entry_cents: 40
 
       fade:
-        enabled: true
+        # Switched off on purpose: every recorded fade on this
+        # asset was a loss (xrp 0/9, sol 0/8, btc 0/6 hits).
+        enabled: false
         min_minutes_left: 10
         spike_pct: 0.05              # price must be this far past the target
         extreme_cents: 88            # YES >= 88c  (or <= 12c) == overreaction
@@ -528,10 +570,14 @@ assets:
         # Take profit for the dip, in cents on top of the entry price.
         # A dip contract spikes for a moment and then collapses back
         # towards zero, so the profit has to be taken during the spike
-        # instead of waiting for the settlement.  5c was the best of
-        # 3..10c on the recorded dip alerts (see scripts/tune_dip_tp.py);
-        # 0 means "hold to expiry" and keeps the old behaviour.
-        take_profit_cents: 5
+        # instead of waiting for the settlement.
+        # 10c: the recorded dip alerts entered at 11-15c and all three
+        # settled NO, so holding to expiry paid -40c.  Replaying the real
+        # price paths (scripts/tune_dip_tp.py) gives -5c at a 5c take
+        # profit and +5c at 10c; the two bounces peaked 13-14c above their
+        # entry, so 10c keeps a few cents of slack.  0 means "hold to
+        # expiry" and keeps the old behaviour.
+        take_profit_cents: 10
 
       momentum:
         enabled: true
@@ -549,6 +595,10 @@ assets:
 
       fade:
         enabled: true
+        # Trade the NO side only: on the recorded fades the YES
+        # side was the losing half (39 alerts, -281c); the NO side
+        # was -85c over 23 alerts.
+        directions: ["NO"]
         min_minutes_left: 10
         spike_pct: 0.05              # price must be this far past the target
         extreme_cents: 88            # YES >= 88c  (or <= 12c) == overreaction
@@ -588,10 +638,14 @@ assets:
         # Take profit for the dip, in cents on top of the entry price.
         # A dip contract spikes for a moment and then collapses back
         # towards zero, so the profit has to be taken during the spike
-        # instead of waiting for the settlement.  5c was the best of
-        # 3..10c on the recorded dip alerts (see scripts/tune_dip_tp.py);
-        # 0 means "hold to expiry" and keeps the old behaviour.
-        take_profit_cents: 5
+        # instead of waiting for the settlement.
+        # 10c: the recorded dip alerts entered at 11-15c and all three
+        # settled NO, so holding to expiry paid -40c.  Replaying the real
+        # price paths (scripts/tune_dip_tp.py) gives -5c at a 5c take
+        # profit and +5c at 10c; the two bounces peaked 13-14c above their
+        # entry, so 10c keeps a few cents of slack.  0 means "hold to
+        # expiry" and keeps the old behaviour.
+        take_profit_cents: 10
 
       momentum:
         enabled: true
@@ -609,6 +663,10 @@ assets:
 
       fade:
         enabled: true
+        # Trade the NO side only: on the recorded fades the YES
+        # side was the losing half (39 alerts, -281c); the NO side
+        # was -85c over 23 alerts.
+        directions: ["NO"]
         min_minutes_left: 10
         spike_pct: 0.05              # price must be this far past the target
         extreme_cents: 88            # YES >= 88c  (or <= 12c) == overreaction
@@ -648,10 +706,14 @@ assets:
         # Take profit for the dip, in cents on top of the entry price.
         # A dip contract spikes for a moment and then collapses back
         # towards zero, so the profit has to be taken during the spike
-        # instead of waiting for the settlement.  5c was the best of
-        # 3..10c on the recorded dip alerts (see scripts/tune_dip_tp.py);
-        # 0 means "hold to expiry" and keeps the old behaviour.
-        take_profit_cents: 5
+        # instead of waiting for the settlement.
+        # 10c: the recorded dip alerts entered at 11-15c and all three
+        # settled NO, so holding to expiry paid -40c.  Replaying the real
+        # price paths (scripts/tune_dip_tp.py) gives -5c at a 5c take
+        # profit and +5c at 10c; the two bounces peaked 13-14c above their
+        # entry, so 10c keeps a few cents of slack.  0 means "hold to
+        # expiry" and keeps the old behaviour.
+        take_profit_cents: 10
 
       momentum:
         enabled: true
@@ -669,6 +731,10 @@ assets:
 
       fade:
         enabled: true
+        # Trade the NO side only: on the recorded fades the YES
+        # side was the losing half (39 alerts, -281c); the NO side
+        # was -85c over 23 alerts.
+        directions: ["NO"]
         min_minutes_left: 10
         spike_pct: 0.05              # price must be this far past the target
         extreme_cents: 88            # YES >= 88c  (or <= 12c) == overreaction

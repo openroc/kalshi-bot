@@ -69,8 +69,16 @@ def read_rows(logbook: str | os.PathLike) -> List[Dict[str, str]]:
     return [r for r in rows if (r.get("setup") or "").strip().lower() == "dip"]
 
 
-def hold_pnl_cents(row: Dict[str, str]) -> Optional[int]:
-    """What the dip would have paid if it had been held to expiry."""
+def hold_pnl_cents(row: Dict[str, str], official_result: Optional[str] = None) -> Optional[int]:
+    """
+    What the dip would have paid if it had been held to expiry.
+
+    A row that was closed early (outcome "tp") or is still open has no
+    expiry outcome of its own, so the *official* Kalshi result of the
+    contract decides what holding to expiry would have paid.  Without it
+    those rows were skipped and the counterfactual silently dropped the
+    very trade that hit its take profit.
+    """
     outcome = (row.get("outcome") or "").strip().lower()
     try:
         entry = int(float(row.get("entry_ask_cents") or 0))
@@ -79,6 +87,11 @@ def hold_pnl_cents(row: Dict[str, str]) -> Optional[int]:
     if outcome == "win":
         return 100 - entry
     if outcome == "loss":
+        return -entry
+    result = (official_result or "").strip().lower()
+    if result == "yes":
+        return 100 - entry
+    if result == "no":
         return -entry
     return None
 
@@ -148,7 +161,7 @@ async def fetch_path(
 
 # ------------------------------------------------------------- counterfactual
 def simulate(
-    trades: Sequence[Tuple[Dict[str, str], Dict[str, Optional[int]]]],
+    trades: Sequence[Tuple[Dict[str, str], Dict[str, Optional[int]], Optional[int]]],
     level: int,
     basis: str,
 ) -> Dict[str, Any]:
@@ -156,9 +169,8 @@ def simulate(
     hits = 0
     pnl = 0
     hold = 0
-    for row, path in trades:
+    for row, path, hold_value in trades:
         entry = int(float(row["entry_ask_cents"]))
-        hold_value = hold_pnl_cents(row)
         if hold_value is None:
             continue
         hold += hold_value
@@ -209,7 +221,7 @@ async def run(args: argparse.Namespace) -> int:
         except Exception:  # noqa: BLE001 - a broken config must not kill the tool
             proxy = ""
     cfg = {"base_url": args.base_url, "proxy": proxy}
-    trades: List[Tuple[Dict[str, str], Dict[str, Optional[int]]]] = []
+    trades: List[Tuple[Dict[str, str], Dict[str, Optional[int]], Optional[int]]] = []
     async with _session() as session:
         client = KalshiClient(cfg, session)
         for row in rows:
@@ -220,12 +232,15 @@ async def run(args: argparse.Namespace) -> int:
             raw_close = market.get("close_time")
             if raw_close:
                 close_ts = _parse_iso_ts(raw_close)
+            official = market.get("result")
             path = await fetch_path(client, ticker, alert_ts, close_ts)
-            trades.append((row, path))
+            hold_value = hold_pnl_cents(row, official)
+            trades.append((row, path, hold_value))
             entry = int(float(row["entry_ask_cents"]))
             print(
                 f"{ticker:32s} entry {entry:3d}c  peak after alert "
-                f"strict={_fmt(path['strict'])} wide={_fmt(path['wide'])}"
+                f"strict={_fmt(path['strict'])} wide={_fmt(path['wide'])}  "
+                f"official={_fmt_official(official)}  hold={_fmt(hold_value)}"
             )
 
     print()
@@ -238,8 +253,9 @@ async def run(args: argparse.Namespace) -> int:
             f"{level:>4}c | {s['hits']:>11} {s['pnl']:>9}c | {w['hits']:>9} {w['pnl']:>8}c"
         )
     base = simulate(trades, 0, "strict")
+    known = sum(1 for _row, _path, hold in trades if hold is not None)
     print("-" * 56)
-    print(f"hold to expiry: {base['hold']}c over {len(trades)} dip alerts")
+    print(f"hold to expiry: {base['hold']}c over {known} dip alerts with a known settlement")
     print()
     for line in CAVEATS:
         print(f"  - {line}")
@@ -248,6 +264,14 @@ async def run(args: argparse.Namespace) -> int:
 
 def _fmt(value: Optional[int]) -> str:
     return "-" if value is None else f"{value}c"
+
+
+def _fmt_official(result: Optional[str]) -> str:
+    """The official Kalshi result ("yes" / "no") as a short label."""
+    text = (result or "").strip().lower()
+    if not text:
+        return "-"
+    return "YES" if text == "yes" else "NO" if text == "no" else text
 
 
 def _yaml_get(path: Path, dotted: str) -> Any:

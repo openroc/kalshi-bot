@@ -133,6 +133,36 @@ class Candidate:
         return self.entry_ask + self.take_profit_cents
 
 
+# --------------------------------------------------------------- direction
+def allowed_directions(settings: Dict[str, Any]) -> Optional[set]:
+    """
+    The trade directions a setup may use, or None when both are allowed.
+
+    The setups derive their direction from the market itself (the fade buys
+    the cheap side, the scalp follows the move), so there was no way to
+    switch one side off from config.yaml.  A setup block may now carry
+
+        directions: ["NO"]
+
+    to trade that side only; an empty list trades neither side.  The key is
+    optional -- without it the behaviour is unchanged.
+    """
+    raw = settings.get("directions")
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        raw = [raw]
+    out = {str(item).strip().upper() for item in raw}
+    out.discard("")
+    return out
+
+
+def direction_allowed(settings: Dict[str, Any], direction: str) -> bool:
+    """True when the setup may trade this side."""
+    allowed = allowed_directions(settings)
+    return True if allowed is None else direction.upper() in allowed
+
+
 # --------------------------------------------------------------- Setup A
 def evaluate_dip(ctx: SetupContext) -> Optional[Candidate]:
     """
@@ -295,6 +325,9 @@ def evaluate_momentum(ctx: SetupContext) -> Optional[Candidate]:
         return None
 
     direction = "YES" if move > 0 else "NO"
+    if not direction_allowed(s, direction):
+        ctx.last_reason = f"direction {direction} is not enabled for this setup"
+        return None
     ask = ctx.ask_yes if direction == "YES" else ctx.ask_no
     if ask is None:
         ctx.last_reason = f"no {direction} ask yet"
@@ -374,6 +407,10 @@ def evaluate_fade(ctx: SetupContext) -> Optional[Candidate]:
         reason = f"YES {ctx.ask_yes}c <= {cheap_cents}c (overreaction)"
     else:
         ctx.last_reason = f"YES {ctx.ask_yes}c is not extreme (need >= {extreme_cents}c or <= {cheap_cents}c)"
+        return None
+
+    if not direction_allowed(s, direction):
+        ctx.last_reason = f"direction {direction} is not enabled for this setup"
         return None
 
     if ask is None:

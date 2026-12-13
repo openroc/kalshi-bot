@@ -21,9 +21,9 @@ triggers.
 
 | Setup | Condition (all configurable per asset) | Alert |
 |---|---|---|
-| **A - Dip Reversal** | price below the contract target **and** YES ask between 5¢ and 15¢ **and** 4–10 min left **and** the price bounced ≥ 0.1 % in the last 60 s **and** the price is within 0.25 % of the target **and** the bounce covers ≥ 50 % of that gap | Buy YES, TP +5¢ (held to expiry when no spike comes) |
+| **A - Dip Reversal** | price below the contract target **and** YES ask between 5¢ and 15¢ **and** 4–10 min left **and** the price bounced ≥ 0.1 % in the last 60 s **and** the price is within 0.25 % of the target **and** the bounce covers ≥ 50 % of that gap | Buy YES, TP +10¢ (held to expiry when no spike comes) |
 | **B - Momentum Scalp** | underlying moved ≥ X % in 30–60 s **and** the odds moved < Y¢ (i.e. odds lag behind) **and** 5–12 min left **and** entry ≤ 40¢ | Buy YES/NO in the direction of the move, TP +10–15¢ |
-| **C - Overreaction Fade** | ≥ 10 min left **and** price spiked ≥ 0.05 % past the target **and** YES ≥ 88¢ (or ≤ 12¢) | Buy the cheap side at ≤ 12¢ |
+| **C - Overreaction Fade** | ≥ 10 min left **and** price spiked ≥ 0.05 % past the target **and** YES ≥ 88¢ (or ≤ 12¢) | Buy the cheap side at ≤ 12¢ (NO side only by default) |
 
 **Why the dip setup is guarded:** without a spike the dip is held to expiry, so
 it only pays when the settlement price is back at the target. A 0.13 % bounce
@@ -34,8 +34,9 @@ on shallow dips whose bounce actually closes the gap. All three default to
 `0` (= no limit), so an old config keeps the old behaviour.
 
 **Why the dip has a take profit:** on the recorded alerts the dip was the only
-setup without an exit, and 5 of 5 dips lost (−47¢): a dip contract spikes for a
-moment and then collapses back to ~0¢. The dip now takes a +5¢ profit during
+setup without an exit, and every dip that was held to the expiry lost. A dip
+contract spikes for a
+moment and then collapses back to ~0¢. The dip now takes a +10¢ profit during
 the spike and only falls back to the expiry when no spike comes (see 4 and 7.3).
 
 Optional **filters** (each on/off; when on, **all** of them must agree):
@@ -325,39 +326,72 @@ instruction.
 
 Setup A (dip reversal) used to be the only setup without an exit: it was held
 to the expiry and paid only when the settlement price came back to the target.
-On the recorded alerts that never happened - **5 of 5 dips lost (-47¢)**.
+On the recorded alerts that never happened.
 
 The recorded price path explains it: a dip contract spikes for a moment and
-then collapses back towards zero (all five ended at ~0¢). Holding to the expiry
-meant holding a contract that was already worthless. The dip therefore carries
-a take profit of **5¢** (`dip.take_profit_cents` in `config.yaml`, tunable at
-runtime with `/set <asset> dip_tp <cents>`), so the profit is taken during the
-spike. When no spike comes the position is still held to expiry - the old
-behaviour. A take profit that would need a price above the 100¢ payout cap is
-dropped and the alert falls back to "hold to expiry".
+then collapses back towards zero. Holding to the expiry meant holding a
+contract that was already worthless. The dip therefore carries a take profit
+of **10¢** (`dip.take_profit_cents` in `config.yaml`, tunable at runtime with
+`/set <asset> dip_tp <cents>`), so the profit is taken during the spike. When
+no spike comes the position is still held to expiry - the old behaviour. A
+take profit that would need a price above the 100¢ payout cap is dropped and
+the alert falls back to "hold to expiry".
 
-The 5¢ default comes from a read-only replay of those five alerts
-(`scripts/tune_dip_tp.py`, see 7.3):
+The default comes from a read-only replay of the dip alerts in the journal
+(`scripts/tune_dip_tp.py`, see 7.3). The verified sample is **three alerts**
+(the Windows journal contains none): they entered at 11-15¢ and all three
+settled **NO**, so holding to expiry paid -40¢.
 
 | take profit | hits (strict) | P/L (strict) | hits (wide) | P/L (wide) |
 |---|---|---|---|---|
-| 3¢ | 3 | -17¢ | 5 | +15¢ |
-| 4¢ | 3 | -14¢ | 5 | +20¢ |
-| **5¢** | **3** | **-11¢** | 4 | +7¢ |
-| 6¢ | 2 | -18¢ | 4 | +11¢ |
-| 8¢ | 2 | -14¢ | 3 | +7¢ |
-| 9¢ | 2 | -12¢ | 3 | +10¢ |
-| hold to expiry | – | -47¢ | – | -47¢ |
+| 5¢ | 2 | -5¢ | 2 | -5¢ |
+| 8¢ | 2 | +1¢ | 2 | +1¢ |
+| **10¢** | **2** | **+5¢** | **2** | **+5¢** |
+| 13¢ | 2 | +11¢ | 2 | +11¢ |
+| 14¢ | 1 | -12¢ | 1 | -12¢ |
+| hold to expiry | – | -40¢ | – | -40¢ |
 
 `strict` counts only the candles after the alert minute (the pessimistic end:
 the spike was already over when the alert fired), `wide` counts the alert
 minute as well (the spike came after the alert). The real result sits between
-the two. 5¢ is the best level under the strict reading and does not depend on
-a knife-edge hit; 4¢ looks better on paper, but its extra hit needs the ask to
-touch exactly 17¢, which an 8-second poll would usually miss.
+the two.
 
-Caveat: the sample is five alerts. This exposes structure, not an edge - re-tune
+Why 10¢ and not the 13¢ that the table likes best: the two alerts that
+actually bounced peaked 14¢ and 13¢ above their entry, so 13¢ only fits
+because it sits *exactly* on the observed peak of one of them. 10¢ keeps
+about 3-4¢ of slack and still turns the same two hits into +5¢ instead of
+-5¢. The third alert (a dip that never bounced) is a full loss at any
+take profit - the real weakness of this setup is the entry price, not the
+exit.
+
+Caveat: the sample is three alerts. This exposes structure, not an edge - re-tune
 with 7.3 as more dips arrive.
+
+### Trading one side only (`directions`)
+
+The setups derive their direction from the market: the fade buys the cheap
+side, the scalp follows the move. A setup block may now carry a direction
+whitelist, so one side can be switched off from `config.yaml`:
+
+```yaml
+      fade:
+        enabled: true
+        directions: ["NO"]      # trade the NO side only
+```
+
+The key is optional - without it both sides fire, exactly as before. An empty
+list (`directions: []`) trades neither side. A blocked side is reported in the
+watch log like every other reason:
+
+```text
+fade: direction YES is not enabled for this setup
+```
+
+The shipped configuration uses it to downgrade setup C: the recorded fades
+split clearly into a losing YES side (39 alerts, -281¢) and a NO side that
+was -85¢ over 23 alerts, so every fade trades the NO side only, and the three
+assets that lost every single fade (`xrp` 0/9, `sol` 0/8, `btc` 0/6) have the
+setup switched off entirely.
 
 ---
 
@@ -404,10 +438,11 @@ assets:
     setups:
       dip:     { enabled: true, max_entry_cents: 15, min_entry_cents: 5,
                 max_gap_pct: 0.25, min_bounce_vs_gap_ratio: 0.5,
-                take_profit_cents: 5, ... }
+                take_profit_cents: 10, ... }
       momentum:{ enabled: true, move_pct: 0.15, window_s: 45,
                 max_entry_cents: 40, ... }
-      fade:    { enabled: true, extreme_cents: 88, cheap_cents: 12, ... }
+      fade:    { enabled: true, extreme_cents: 88, cheap_cents: 12,
+                directions: ["NO"], ... }
   silver: ...        # identical knobs, separate numbers
 filters:
   trend: { enabled: false, timeframe: "1h", fast_ema: 12, slow_ema: 26 }
@@ -432,6 +467,7 @@ up; `trading_hours.windows` gates the session (UTC by default).
 | `news_calendar.mode` | `"pause"` suppresses alerts near a high-impact USD event, `"flag"` still sends the alert but tags it `⚠️ NEWS: …`. |
 | `logging.alerts_csv` / `logging.record_file` / `logging.record_while_live` | Journal path, recorder path, and whether the raw feed is recorded while live. |
 | `telegram.allowed_chat_ids_env` | Name of the env var holding the allowed chat id(s). |
+| `<asset>.setups.<setup>.directions` | Optional whitelist of the trade directions a setup may use, e.g. `directions: ["NO"]`. Without the key both sides fire; an empty list trades neither side (see 4). |
 
 ### Adding another 15-minute series (SPX, WTI, copper, …)
 
@@ -592,6 +628,11 @@ sampling uncertainty of the 8-second poll - the real result sits between them.
 The last candle of a settled market reports a 100¢ ask; that is a settlement
 sentinel and not a tradable quote, so it is dropped.
 
+An alert that was already closed at its take profit has no expiry outcome of
+its own, so the tool asks Kalshi for the official result of that contract and
+uses it to value what holding to expiry would have paid. Without that, the
+counterfactual silently dropped the only trade that actually hit its target.
+
 Relative paths (`.env`, `config.yaml`, `logs/alerts.csv`) are resolved against
 the checkout, so the tool also works when it is started from another directory.
 
@@ -613,9 +654,9 @@ reports that as a TLS problem instead of blaming the network.
 
 When the rules change - a new take profit, new filters, new assets - the P/L
 of the alerts from *before* the change is not comparable with the P/L after
-it. (The five old dip alerts had no take profit at all, so their -47¢ says
-nothing about the new 5¢ rule.) The journal format never changes, so the two
-eras are kept apart in **files**:
+it. (The archived era contains dip alerts without a take profit at all, so
+their P/L says nothing about the 10¢ rule.) The journal format never changes,
+so the two eras are kept apart in **files**:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\archive_journal.py --before 2026-12-12T17:50
