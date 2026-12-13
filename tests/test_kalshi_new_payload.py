@@ -171,6 +171,76 @@ def test_to_cents_still_normalises_dollars():
     assert to_cents(74) == 74
 
 
+# ------------------------------------------------- dollar quotes of one dollar
+def test_a_dollar_quote_of_one_dollar_is_one_hundred_cents():
+    """
+    A "*_dollars" field is always a dollar price.
+
+    "1.0000" is $1.00 = 100c.  The generic heuristic of `to_cents` reads
+    every value from 1 upwards as cents, so a certain market used to turn
+    into a 1c quote - and a claim could miss its take profit because of it.
+    """
+    market = dict(LIVE_MARKET)
+    market.update({
+        "yes_ask_dollars": "1.0000",
+        "yes_bid_dollars": "0.9900",
+        "no_bid_dollars": "0.0000",
+        "no_ask_dollars": "0.0000",
+        "last_price_dollars": "1.0000",
+    })
+    contract = parse_contract(market, "KXGOLD15M")
+
+    assert contract.yes_ask == 100
+    assert contract.yes_bid == 99
+    assert contract.last_price == 100
+    # A quote of 0 still means "no market here".
+    assert contract.no_bid is None
+    assert contract.no_ask is None
+
+
+def test_the_dollar_field_wins_over_the_cent_field_at_one_dollar():
+    market = dict(LIVE_MARKET)
+    market["yes_ask"] = 7  # stale cents field
+    market["yes_ask_dollars"] = "1.0000"
+    contract = parse_contract(market, "KXGOLD15M")
+    assert contract.yes_ask == 100
+
+
+def test_the_plain_fields_stay_cent_prices():
+    """The older payloads quote cents - they must not be read as dollars."""
+    contract = parse_contract({
+        "ticker": "KXSILVER15M-26NOV260115-15",
+        "yes_bid": 8,
+        "yes_ask": 12,
+        "no_bid": 90,
+        "no_ask": 94,
+    })
+    assert contract.yes_bid == 8
+    assert contract.yes_ask == 12
+    assert contract.no_bid == 90
+    assert contract.no_ask == 94
+
+
+def test_the_websocket_ticker_reads_a_dollar_quote_of_one_dollar():
+    """The websocket ticker uses the same reader as the REST snapshot."""
+    from k15m.kalshi import Contract, MarketBook
+
+    book = MarketBook()
+    contract = Contract(ticker="KXGOLD15M-26DEC110500-00", series_ticker="KXGOLD15M")
+    book.contracts[contract.ticker] = contract
+
+    book.apply_ticker({
+        "market_ticker": "KXGOLD15M-26DEC110500-00",
+        "yes_ask_dollars": "1.0000",
+        "yes_bid_dollars": "0.9600",
+        "no_ask_dollars": "0.0400",
+    })
+
+    assert contract.yes_ask == 100
+    assert contract.yes_bid == 96
+    assert contract.no_ask == 4
+
+
 class _StubClient:
     """Minimal stand-in for KalshiClient (no network in tests)."""
 

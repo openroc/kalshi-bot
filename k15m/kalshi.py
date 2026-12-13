@@ -160,12 +160,46 @@ def _quote_cents(value: Any) -> Optional[int]:
     return cents
 
 
+def _dollars_cents(value: Any) -> Optional[int]:
+    """
+    A price out of a ``*_dollars`` field, in cents.
+
+    Those fields are always dollars, never cents: "1.0000" is $1.00 = 100c.
+    The heuristic of `to_cents` cannot be used here - it reads every value
+    from 1 upwards as cents, so a certain market ("1.0000") would turn into
+    a 1c quote and a claim could miss its take profit.
+    A quote of 0 means "no market here" and is reported as missing.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        value = value.strip().replace("$", "")
+        if value in ("", "None", "null"):
+            return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number <= 0:
+        return None
+    cents = int(round(number * 100))
+    if cents <= 0:
+        return None
+    return cents
+
+
 def _price_cents(market: Dict[str, Any], *names: str) -> Optional[int]:
-    """Read the first usable price from a set of candidate field names."""
+    """
+    Read the first usable price from a set of candidate field names.
+
+    A ``*_dollars`` field is a dollar price and is always read as one; the
+    plain fields of the older payloads are cent prices.
+    """
     for name in names:
         if name not in market:
             continue
-        cents = _quote_cents(market.get(name))
+        raw = market.get(name)
+        cents = _dollars_cents(raw) if name.endswith("_dollars") else _quote_cents(raw)
         if cents is not None:
             return cents
     return None

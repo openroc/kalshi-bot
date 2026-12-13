@@ -508,6 +508,36 @@ def test_the_refresh_keeps_the_quotes_the_payload_does_not_carry(tmp_path, confi
     assert engine._claim_contracts[XRP].yes_ask == 40
 
 
+def test_the_refresh_keeps_a_certainty_price(tmp_path, config):
+    """
+    A market that trades at one dollar is 100c, not 1c.
+
+    The REST snapshot of a claimed alert is read as a dollar price, so a
+    certain market must not look like a worthless one - otherwise the take
+    profit of the claim would be missed.
+    """
+    market = {
+        "ticker": XRP,
+        "status": "active",
+        "close_time": 2_500.0,
+        "yes_ask_dollars": "1.0000",
+        "no_ask_dollars": "0.0000",
+        "floor_strike": 0.782,
+    }
+    engine, logbook, client = _engine(tmp_path, config, {XRP: market}, [_row()])
+
+    asyncio.run(engine.claim_open_alerts(now=2_000.0))
+
+    assert engine._claim_contracts[XRP].yes_ask == 100
+    assert engine._claim_contracts[XRP].no_ask is None
+
+    # The take profit target is 27c - the certain market is far above it.
+    asyncio.run(engine.check_open_alerts(now=2_100.0))
+    row = _read(logbook)[0]
+    assert row["outcome"] == "tp"
+    assert row["odds_at_tp"] == "100"
+
+
 def test_a_claimed_alert_does_not_take_the_wrong_contract(tmp_path, config):
     """A claimed alert of an old window must not be settled with today's contract."""
     from k15m.kalshi import Contract
