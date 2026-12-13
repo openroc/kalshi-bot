@@ -35,8 +35,9 @@ from zoneinfo import ZoneInfo
 from .config import Config
 from .filters import FilterInputs, evaluate_all
 from .indicators import PriceSeries, correlation, trend_from_bars
-from .kalshi import Contract
+from .kalshi import Contract, parse_contract
 from .logbook import Logbook
+from .reclaim import alert_fields, official_outcome, ticker_close_time, unsettled_rows
 from .settings_store import SETTING_ALIASES
 from .setups import EVALUATORS, MAX_PAYOUT_CENTS, Candidate, OddsHistory, SetupContext
 
@@ -112,6 +113,9 @@ class ActiveAlert:
     outcome: str = ""
     pnl_cents: Optional[float] = None
     notes: str = ""
+    # True when the alert was re-adopted from the journal instead of fired
+    # by this process (see ``Engine.claim_open_alerts``).
+    claimed: bool = False
 
 
 class Engine:
@@ -134,6 +138,7 @@ class Engine:
         series: Optional[Dict[str, PriceSeries]] = None,
         macro: Optional[Dict[str, Any]] = None,
         feeds: Optional[Dict[str, Any]] = None,
+        kalshi_client: Optional[Any] = None,
         dry_run: bool = False,
         clock=time.time,
     ) -> None:
@@ -183,6 +188,18 @@ class Engine:
         self._watch_notes: Dict[str, str] = {}         # asset -> note
         self._watch_reasons: Dict[str, Dict[str, str]] = {}  # asset -> setup -> reason
         self._watch_logged_at: float = 0.0
+        # The Kalshi client, used to look up the official settlement of the
+        # alerts a previous process left open (read only, never trading).
+        self.kalshi_client = kalshi_client
+        # Market payloads of the claimed alerts, with the time they were
+        # fetched - the client must not be hammered with one request per
+        # alert per second.
+        self._market_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        # Tickers whose market could not be read (warned about once).
+        self._market_failed: set = set()
+        # Alerts that expired but that Kalshi has not finalized yet: they
+        # are retried until the official result shows up.
+        self._claimed_pending: Dict[str, Dict[str, str]] = {}
 
     # =================================================================
     # helpers
@@ -779,6 +796,195 @@ class Engine:
             )
 
     # =================================================================
+    # re-adopting the alerts of a previous process
+    # =================================================================
+
+    async def _market(
+        self, ticker: str, now: float, ttl: float = 30.0
+    ) -> Optional[Dict[str, Any]]:
+        """
+        The market payload of a ticker (read only, cached for a moment).
+
+        Only ``GET /markets/{ticker}`` is used - the bot never talks to a
+        trading endpoint.
+        """
+        if self.kalshi_client is None:
+            return None
+        cached = self._market_cache.get(ticker)
+        if cached is not None and (now - cached[0]) < ttl:
+            return cached[1]
+        try:
+            market = await self.kalshi_client.get_market(ticker)
+        except Exception as exc:  # noqa: BLE001 - a lookup must never kill the loop
+            if ticker not in self._market_failed:
+                self._market_failed.add(ticker)
+                log.warning("could not read the market %s: %s", ticker, exc)
+            return None
+        if not market:
+            return None
+        self._market_cache[ticker] = (now, market)
+        return market
+
+    def _series_ticker(self, asset: str) -> str:
+        try:
+            return str(self.config.asset(asset).get("kalshi_series", "") or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    async def claim_open_alerts(self, now: Optional[float] = None) -> Dict[str, int]:
+        """
+        Adopt the alerts that a previous process left open in the journal.
+
+        The take profit and the settlement of an alert are handled by the
+        process that fired it.  A restart in between left the journal row
+        open forever, because the new process had no memory of the alert.
+        Here the journal is read again and every open row is handled:
+
+        * Kalshi has finalized the contract -> the official result is
+          booked (outcome / pnl_cents / notes; the settlement_price column
+          stays empty, it holds the price the bot read itself);
+        * the contract is still running -> the alert is rebuilt and put back
+          under watch, so the take profit and the expiry are handled again;
+        * the contract expired but Kalshi has not finalized it yet -> nothing
+          is written, the row is retried on the next call.
+
+        The method is idempotent and safe to call as often as we like.
+        """
+        now = now if now is not None else self.clock()
+        counts = {"settled": 0, "resumed": 0, "pending": 0}
+        if self.logbook is None:
+            return counts
+        try:
+            rows = unsettled_rows(self.logbook.path)
+        except OSError as exc:
+            log.warning("could not read the journal to claim open alerts: %s", exc)
+            return counts
+
+        pending: Dict[str, Dict[str, str]] = {}
+        for row in rows:
+            ticker = str(row.get("ticker", "") or "")
+            if not ticker:
+                continue
+            key = f"{row.get('asset', '')}|{row.get('setup', '')}|{ticker}"
+            if key in self._active:
+                # Already under watch (claimed on an earlier call).
+                await self._refresh_claim(ticker, now)
+                continue
+            market = await self._market(ticker, now)
+            if not market:
+                pending[ticker] = row
+                counts["pending"] += 1
+                continue
+            status = str(market.get("status", "") or "").lower()
+            result = str(market.get("result", "") or "").lower()
+            contract = parse_contract(market, self._series_ticker(str(row.get("asset", ""))))
+            close_time = contract.close_time or ticker_close_time(ticker)
+            if status == "finalized" and result in ("yes", "no"):
+                if self._book_official(row, market, now):
+                    counts["settled"] += 1
+                else:
+                    pending[ticker] = row
+                    counts["pending"] += 1
+                continue
+            if close_time and now >= close_time:
+                # Expired, but Kalshi has not finalized it yet.  The official
+                # result is the only thing we book for a claimed alert, so
+                # wait for it instead of guessing.
+                pending[ticker] = row
+                counts["pending"] += 1
+                continue
+            self._resume_claim(row, contract, close_time)
+            counts["resumed"] += 1
+        self._claimed_pending = pending
+        if any(counts.values()):
+            log.info(
+                "claimed open alerts: %s settled, %s resumed, %s waiting for Kalshi",
+                counts["settled"], counts["resumed"], counts["pending"],
+            )
+        return counts
+
+    async def _refresh_claim(self, ticker: str, now: float) -> None:
+        """Keep the prices of a claimed alert fresh (the take profit needs them)."""
+        contract = self._contract_by_ticker.get(ticker)
+        if contract is None:
+            return
+        self._market_cache.pop(ticker, None)
+        market = await self._market(ticker, now)
+        if not market:
+            return
+        fresh = parse_contract(market, contract.series_ticker)
+        contract.yes_ask = fresh.yes_ask
+        contract.no_ask = fresh.no_ask
+        contract.yes_bid = fresh.yes_bid
+        contract.no_bid = fresh.no_bid
+        contract.last_price = fresh.last_price
+        contract.status = fresh.status
+
+    def _resume_claim(self, row: Dict[str, str], contract: Contract, close_time: float) -> None:
+        """Put a claimed alert back under watch."""
+        fields = alert_fields(row, close_time)
+        alert = ActiveAlert(claimed=True, **fields)
+        if not alert.close_time:
+            log.warning(
+                "cannot resume %s: the close time of the contract is unknown",
+                alert.ticker,
+            )
+            return
+        self._active[alert.key] = alert
+        self._contract_by_ticker[alert.ticker] = contract
+        # The alert already fired for this contract: never fire it twice.
+        self._fired_at[alert.key] = alert.alerted_ts
+        log.info(
+            "resumed the open alert %s (%s/%s) - the bot restarted while it was live",
+            alert.ticker, alert.asset, alert.setup,
+        )
+
+    def _book_official(self, row: Dict[str, str], market: Dict[str, Any], now: float) -> bool:
+        """
+        Book the official settlement of a claimed alert into the journal.
+
+        Only ``outcome``, ``pnl_cents`` and ``notes`` are written: the
+        settlement_price column holds the price the bot read itself and must
+        not be mixed up with the official result.
+        """
+        if self.logbook is None:
+            return False
+        result = str(market.get("result", "") or "").lower()
+        entry = 0
+        try:
+            entry = int(float(str(row.get("entry_ask_cents", "0") or 0)))
+        except (TypeError, ValueError):
+            entry = 0
+        outcome = official_outcome(result, str(row.get("direction", "") or ""), entry)
+        if outcome is None:
+            return False
+        final, pnl = outcome
+        stamp = datetime.fromtimestamp(now).isoformat(timespec="seconds")
+        notes = str(row.get("notes", "") or "").strip()
+        note = (
+            f"official settlement backfilled {stamp} from Kalshi result={result} "
+            "(finalized) - the bot was offline when the contract expired"
+        )
+        notes = f"{notes}; {note}" if notes else note
+        self.logbook.update_alert(
+            {
+                "ticker": str(row.get("ticker", "") or ""),
+                "alert_ts": str(row.get("alert_ts", "") or ""),
+                "setup": str(row.get("setup", "") or ""),
+            },
+            {
+                "outcome": final,
+                "pnl_cents": "%.1f" % pnl,
+                "notes": notes,
+            },
+        )
+        log.info(
+            "booked the official settlement of %s: %s (%.1fc)",
+            row.get("ticker", ""), final, pnl,
+        )
+        return True
+
+    # =================================================================
     # TP tracking and settlement
     # =================================================================
     async def check_open_alerts(self, now: Optional[float] = None) -> None:
@@ -789,7 +995,9 @@ class Engine:
         """
         now = now if now is not None else self.clock()
         for key, alert in list(self._active.items()):
-            contract = self._contract_by_ticker.get(alert.ticker) or self.contracts.get(alert.asset)
+            contract = self._contract_by_ticker.get(alert.ticker)
+            if contract is None and not alert.claimed:
+                contract = self.contracts.get(alert.asset)
             if contract is None:
                 continue
 
@@ -824,6 +1032,18 @@ class Engine:
 
             # ---- settlement -------------------------------------------
             if now >= alert.close_time and not alert.settled:
+                # A claimed alert (re-adopted from the journal) is settled
+                # with the official Kalshi result when it is available, so
+                # the outcome of a bot that was offline matches the one of
+                # a bot that watched the contract to the end.
+                official = None
+                if alert.claimed and self.kalshi_client is not None:
+                    market = await self._market(alert.ticker, now)
+                    if market:
+                        status = str(market.get("status", "") or "").lower()
+                        result = str(market.get("result", "") or "").lower()
+                        if status == "finalized" and result in ("yes", "no"):
+                            official = official_outcome(result, alert.direction, alert.entry_ask)
                 series = self.series.get(alert.asset)
                 settlement_price = None
                 if series:
@@ -843,6 +1063,8 @@ class Engine:
                 if alert.tp_hit:
                     final = "tp"
                     pnl = alert.pnl_cents
+                elif official is not None:
+                    final, pnl = official
                 elif won is None:
                     final = "unknown"
                     pnl = None
@@ -853,18 +1075,27 @@ class Engine:
                 alert.pnl_cents = pnl
                 if self.logbook:
                     try:
+                        updates = {
+                            "odds_at_expiry": contract.yes_ask,
+                            "outcome": final,
+                            "pnl_cents": pnl,
+                        }
+                        if official is not None:
+                            # The official result is booked; the price the bot
+                            # read itself stays out of the settlement_price
+                            # column so the two never get mixed up.
+                            note = "settled with the official Kalshi result"
+                            notes = str(alert.notes or "").strip()
+                            updates["notes"] = f"{notes}; {note}" if notes else note
+                        else:
+                            updates["settlement_price"] = settlement_price
                         self.logbook.update_alert(
                             {
                                 "ticker": alert.ticker,
                                 "alert_ts": alert.alerted_ts,
                                 "setup": alert.setup,
                             },
-                            {
-                                "odds_at_expiry": contract.yes_ask,
-                                "settlement_price": settlement_price,
-                                "outcome": final,
-                                "pnl_cents": pnl,
-                            },
+                            updates,
                         )
                     except OSError as exc:
                         # The journal is busy (a reader has it open).  Keep the

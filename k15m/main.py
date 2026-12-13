@@ -320,6 +320,9 @@ async def run_live(args: argparse.Namespace) -> int:
         client = KalshiClient(kalshi_cfg, session)
         book = MarketBook()
         stream = KalshiStream(client, book)
+        # The engine needs the client to settle the alerts that a previous
+        # process left open (read only: GET /markets/{ticker}).
+        engine.kalshi_client = client
 
         # Reachability preflight: say up front when this host cannot reach
         # Kalshi, instead of leaving the user with silent alerts later.
@@ -380,6 +383,7 @@ async def run_live(args: argparse.Namespace) -> int:
         # ---------------- main loop ----------------------------------
         interval = float(config.get("loop_interval_s", 1.0))
         last_macro = 0.0
+        last_claim = 0.0
         errors = 0
         log.info("running in %s mode (interval %.1fs)", "paper" if dry_run else "live", interval)
         try:
@@ -398,6 +402,15 @@ async def run_live(args: argparse.Namespace) -> int:
                     await engine.tick(now)
                     await engine.check_open_alerts(now)
                     await engine.check_health(now)
+
+                    # Alerts a previous process left open in the journal:
+                    # settled with the official result when the contract is
+                    # over, watched again when it is still running.  Cheap
+                    # enough to retry every minute (the journal is small and
+                    # the market payload is cached).
+                    if (now - last_claim) > 60:
+                        last_claim = now
+                        await engine.claim_open_alerts(now)
 
                     if macro and (now - last_macro) > 60:
                         last_macro = now

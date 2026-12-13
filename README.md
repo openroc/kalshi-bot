@@ -640,6 +640,30 @@ shown per row):
 
 ---
 
+### 7.5 A restart in the middle of an alert (restart recovery)
+
+The take profit and the settlement of an alert are handled by the process
+that fired it. If the bot is restarted in between, the new process has no
+memory of that alert - and the journal row stayed `open` forever.
+
+The bot now re-adopts those rows itself, on startup and once a minute
+afterwards:
+
+* Kalshi has **finalized** the contract -> the official result is booked
+  (`outcome`, `pnl_cents` and a note in `notes`). The `settlement_price`
+  column stays empty: it holds the price the bot read itself, the two are
+  never mixed up.
+* the contract is **still running** -> the alert is rebuilt and watched
+  again, so the take profit and the expiry are handled as usual.
+* the contract **expired but Kalshi has not finalized it yet** -> nothing is
+  written; the row is retried until the official result shows up.
+
+Only `GET /markets/{ticker}` is used for this - read-only, never a trading
+endpoint. The journal format does not change, and the check is idempotent:
+running it twice changes nothing.
+
+---
+
 ## 8. Run it 24/7 on a VPS
 
 Pick one of the three hosts below – all of them run Ubuntu 24.04 and the
@@ -799,6 +823,7 @@ k15m/
   reconcile.py      read-only comparison against Kalshi's official results
   tune_dip_tp.py    read-only counterfactual for the dip take profit
   archive.py        splits the journal into eras (old rows -> archive file)
+  reclaim.py        re-adopts the alerts a restart left open in the journal
   bootstrap.py      environment bootstrap (SSL_CERT_FILE before aiohttp)
   main.py           CLI (live / paper / replay / demo / probe)
 scripts/
