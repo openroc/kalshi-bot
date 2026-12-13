@@ -971,6 +971,31 @@ shown per row):
 .\.venv\Scripts\python.exe -m k15m.main --mode report --since 2026-12-12T17:50
 ```
 
+#### Every live start archives the previous run
+
+`python -m k15m.main --mode live` does that by itself: before the bot starts,
+the rows of the last run move to `logs/archive/alerts-through-<stamp>.csv`
+(same 21 columns, plus the `.meta.txt` sidecar) and the live journal starts
+again with an empty header. The P/L report of the running bot - the CSV
+report, `--mode report` and the Telegram `/pnl` - then shows **the alerts of
+this run only**, and every older run keeps its own archive file.
+
+* The archive is written first and the live journal is replaced atomically,
+  so a crash cannot lose rows; if the journal changed while the archive was
+  written, nothing is moved and the error is logged.
+* Alerts that were still open when the bot stopped move into the archive as
+  well (`logging.archive_include_open: true`, the default). They are not
+  settled by the bot then, but their rows are not lost - check them against
+  Kalshi's official results with
+  `python -m k15m.reconcile --logbook logs\archive\alerts-through-<stamp>.csv`.
+  With `logging.archive_include_open: false` they stay in the live journal
+  and are settled after the restart (see 7.5).
+* `logging.archive_on_start: false` switches the automatic archive off.
+* Paper mode (`--mode paper`) never archives: it writes to the same journal
+  and would take it away from the bot that is really running.
+* Stop the bot before starting a new one - two live processes on one journal
+  write to the same file.
+
 ---
 
 ### 7.5 A restart in the middle of an alert (restart recovery)

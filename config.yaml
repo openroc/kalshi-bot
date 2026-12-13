@@ -989,5 +989,16 @@ logging:
   watch_summary_s: 60
   # Raw feed recorder (JSONL) -- feed this file to --mode replay
   record_file: "logs/session.jsonl"
+  # Every live start archives the rows of the previous run into
+  # logs/archive/ and begins with an empty journal, so the P/L report of the
+  # running bot shows the alerts of this run only.
+  archive_on_start: true
+  # true: the alerts that were still open when the bot stopped move into the
+  # archive too (the report stays free of the previous run, but those
+  # contracts are not settled by the bot).
+  # false: they stay in the live journal and are settled after the restart.
+  archive_include_open: true
+  # Where the archives go.  Empty = the "archive" folder next to the journal.
+  archive_dir: ""
   # Also write raw feed to disk while live
   record_while_live: false

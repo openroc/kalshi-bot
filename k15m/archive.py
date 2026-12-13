@@ -282,6 +282,59 @@ def archive_journal(
 
 
 # --------------------------------------------------------------------- cli
+def archive_previous_run(
+    logbook: str | os.PathLike,
+    archive_dir: Optional[str | os.PathLike] = None,
+    label: Optional[str] = None,
+    include_open: bool = True,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Archive everything the previous run left in the journal.
+
+    This is what the bot does when it starts: the rows of the last run move
+    into ``logs/archive/`` and the live journal begins again with an empty
+    header.  The report of the running bot then shows the alerts of *this*
+    run only - the older rows live in their own archive file, which has the
+    same 21 columns and can be read by every read-only tool.
+
+    ``include_open`` decides what happens to the alerts that were still open
+    when the bot stopped:
+
+    * ``True``  - they move into the archive as well.  The report stays
+      completely free of the previous run, but those contracts are never
+      settled by the bot.
+    * ``False`` - they stay in the live journal and the bot re-adopts them
+      after the restart (see ``k15m.reclaim``), so they are settled as usual.
+
+    Returns the summary of ``archive_journal`` plus the number of rows that
+    were still open.
+    """
+    source = Path(logbook)
+    if not source.exists():
+        return {
+            "archived": 0, "kept": 0, "open": 0, "archive": None, "meta": None,
+            "skipped": True,
+        }
+
+    before_ts = now if now is not None else time.time()
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(before_ts))
+    name = label or f"alerts-through-{stamp}"
+
+    rows = read_rows(source)
+    open_rows = [row for row in rows if not is_closed(row)]
+
+    result = archive_journal(
+        source,
+        before_ts,
+        archive_dir=archive_dir,
+        label=name,
+        keep_open=include_open,
+    )
+    result["open"] = len(open_rows)
+    return result
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Split the alert journal: old rows to an archive, new rows stay.")
@@ -293,7 +346,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="where to put the archive (default: <journal dir>/archive)")
     parser.add_argument("--label", default=None, help="file name stem of the archive")
     parser.add_argument("--keep-open", action="store_true",
-                        help="keep still-open alerts in the live journal")
+                        help="move the still-open alerts into the archive as well "
+                             "(by default they stay in the live journal)")
     parser.add_argument("--dry-run", action="store_true", help="only show what would happen")
     return parser
 

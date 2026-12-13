@@ -266,14 +266,80 @@ def build_command_handler(engine: Engine, config: Config, settings: SettingsStor
 
 
 # ------------------------------------------------------------------- live
+def _archive_previous_run(journal_path: str, config: Config) -> None:
+    """
+    Move the rows of the last run into ``logs/archive/`` before the bot starts.
+
+    The journal of a running bot then holds the alerts of *this* run only, so
+    the P/L report is not mixed with the rows of an older era (which ran
+    under different rules).  The archive has the same 21 columns, so every
+    read-only tool can read it.
+
+    A failure here is logged but never stops the bot: the alerts matter more
+    than a clean journal.
+    """
+    if not bool(config.get("logging.archive_on_start", True)):
+        log.info("the archive-on-start is switched off (logging.archive_on_start)")
+        return
+
+    include_open = bool(config.get("logging.archive_include_open", True))
+    archive_dir = str(config.get("logging.archive_dir", "") or "").strip() or None
+
+    try:
+        from .archive import archive_previous_run
+
+        result = archive_previous_run(
+            journal_path, archive_dir=archive_dir, include_open=include_open,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.error(
+            "could not archive the journal of the previous run (%s): %s - "
+            "the report of this run will contain the older rows as well",
+            journal_path, exc,
+        )
+        return
+
+    if result.get("skipped"):
+        log.info("no rows of a previous run to archive (%s)", journal_path)
+        return
+
+    log.info(
+        "archived %d row(s) of the previous run -> %s",
+        result.get("archived", 0), result.get("archive"),
+    )
+    open_rows = int(result.get("open", 0) or 0)
+    if open_rows:
+        if include_open:
+            log.warning(
+                "%d alert(s) were still open and moved into the archive as well - "
+                "they are not settled by the bot (check them with: "
+                "python -m k15m.reconcile --logbook %s)",
+                open_rows, result.get("archive"),
+            )
+        else:
+            log.info(
+                "%d alert(s) of the previous run were still open - they stay in "
+                "the journal and are settled after the restart",
+                open_rows,
+            )
+
+
 async def run_live(args: argparse.Namespace) -> int:
     import aiohttp
 
     settings = SettingsStore(args.settings)
     config = Config.load(args.config, settings=settings)
-    logbook = Logbook(args.logbook or str(config.get("logging.alerts_csv", "logs/alerts.csv")))
-    telegram = _make_telegram(config, args.dry_run)
     dry_run = args.dry_run or args.mode == "paper"
+    journal_path = args.logbook or str(config.get("logging.alerts_csv", "logs/alerts.csv"))
+
+    # Only a real live run owns the journal.  Paper mode writes to the same
+    # file, so archiving there would take the journal away from the bot that
+    # is really running.
+    if not dry_run:
+        _archive_previous_run(journal_path, config)
+
+    logbook = Logbook(journal_path)
+    telegram = _make_telegram(config, args.dry_run)
 
     engine = Engine(
         config=config,
