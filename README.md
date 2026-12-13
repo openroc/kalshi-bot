@@ -662,6 +662,12 @@ Only `GET /markets/{ticker}` is used for this - read-only, never a trading
 endpoint. The journal format does not change, and the check is idempotent:
 running it twice changes nothing.
 
+The same repair without restarting the bot (it backs the journal up first):
+
+```powershell
+.\.venv\Scripts\python.exe scripts\claim_open_alerts_once.py
+```
+
 ---
 
 ## 8. Run it 24/7 on a VPS
@@ -833,6 +839,7 @@ scripts/
   reconcile_settlements.py  journal vs. Kalshi's official results
   tune_dip_tp.py    re-tune the dip take profit from the journal
   archive_journal.py  split the journal into eras (old rows -> archive)
+  claim_open_alerts_once.py  settle the alerts a restart left open, without restarting
 deploy/
   setup_ubuntu.sh   one-shot Ubuntu VPS setup
   k15m.service      systemd unit
