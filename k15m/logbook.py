@@ -172,6 +172,28 @@ class Logbook:
             return 2
 
     # -------------------------------------------------------------- read
+    def count_since(self, ts: float) -> int:
+        """
+        How many alerts were journalled at or after ``ts``.
+
+        Used to seed the per-window alert counter after a restart: the
+        counter lives in memory only, so without this a restart in the
+        middle of a busy window would hand out a fresh allowance.
+        """
+        count = 0
+        try:
+            with self.path.open("r", newline="", encoding="utf-8") as fh:
+                for row in csv.DictReader(fh):
+                    try:
+                        value = float(row.get("alert_ts") or "")
+                    except ValueError:
+                        continue
+                    if value >= ts:
+                        count += 1
+        except OSError:
+            return 0
+        return count
+
     def recent(self, limit: int = 10) -> List[Dict[str, str]]:
         try:
             with self.path.open("r", newline="", encoding="utf-8") as fh:

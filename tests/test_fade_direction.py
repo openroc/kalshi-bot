@@ -12,8 +12,8 @@ These tests pin down the new behaviour and the shipped configuration:
 
   * without the key both sides still fire (nothing changes by accident),
   * "directions: [NO]" blocks the YES side of the fade and of the scalp,
-  * config.yaml trades the NO side only and has the three worst assets
-    (xrp/sol/btc) switched off completely.
+  * config.yaml keeps the NO-side whitelist, but the fade itself is
+    switched off on every asset (see the review above).
 """
 
 from __future__ import annotations
@@ -154,9 +154,26 @@ def test_the_three_worst_assets_have_the_fade_switched_off(config):
         assert config.setup_enabled(name, "fade") is False
 
 
-def test_the_other_assets_keep_the_fade(config):
-    for name in ("eth", "doge", "bnb", "hype"):
-        assert config.setup_enabled(name, "fade") is True, f"{name}.fade is off"
+def test_the_fade_is_switched_off_on_every_asset(config):
+    """
+    The setup was downgraded one step further.
+
+    The official settlement review of the recorded fades showed 78 alerts,
+    a 20.5% hit rate against a 42.3% break-even rate and -443c in total,
+    and replaying the real price paths gave a negative result for every
+    take profit on the NO side.  The fade is therefore switched off
+    everywhere; the code and the direction whitelist stay in place.
+    """
+    for name in config.asset_names:
+        assert config.setup_enabled(name, "fade") is False, f"{name}.fade is still enabled"
+        assert config.setup_cfg(name, "fade").get("enabled") is False, name
+
+
+def test_the_fade_keeps_its_direction_whitelist(config):
+    """Switching the fade back on must not resurrect the losing YES side."""
+    for name in config.asset_names:
+        fade = config.setup_cfg(name, "fade")
+        assert fade.get("directions") == ["NO"], f"{name}.fade: {fade.get('directions')}"
 
 
 def test_the_dip_take_profit_is_ten_cents_everywhere(config):

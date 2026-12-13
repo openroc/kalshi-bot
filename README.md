@@ -22,8 +22,8 @@ triggers.
 | Setup | Condition (all configurable per asset) | Alert |
 |---|---|---|
 | **A - Dip Reversal** | price below the contract target **and** YES ask between 5¢ and 15¢ **and** 4–10 min left **and** the price bounced ≥ 0.1 % in the last 60 s **and** the price is within 0.25 % of the target **and** the bounce covers ≥ 50 % of that gap | Buy YES, TP +10¢ (held to expiry when no spike comes) |
-| **B - Momentum Scalp** | underlying moved ≥ X % in 30–60 s **and** the odds moved < Y¢ (i.e. odds lag behind) **and** 5–12 min left **and** entry ≤ 40¢ | Buy YES/NO in the direction of the move, TP +10–15¢ |
-| **C - Overreaction Fade** | ≥ 10 min left **and** price spiked ≥ 0.05 % past the target **and** YES ≥ 88¢ (or ≤ 12¢) | Buy the cheap side at ≤ 12¢ (NO side only by default) |
+| **B - Momentum Scalp** | underlying moved ≥ X % in 30–60 s **and** the odds moved < Y¢ (i.e. odds lag behind) **and** 5–12 min left **and** entry ≥ 12¢ **and** entry ≤ 40¢ | Buy YES/NO in the direction of the move, TP +10–15¢ |
+| **C - Overreaction Fade** | ≥ 10 min left **and** price spiked ≥ 0.05 % past the target **and** YES ≥ 88¢ (or ≤ 12¢) | Buy the cheap side at ≤ 12¢ (NO side only by default) — **switched off in the shipped config** (see 4) |
 
 **Why the dip setup is guarded:** without a spike the dip is held to expiry, so
 it only pays when the settlement price is back at the target. A 0.13 % bounce
@@ -47,7 +47,8 @@ Optional **filters** (each on/off; when on, **all** of them must agree):
 * **DXY direction** – a rising dollar usually pressures metals.
 
 **Reliability:** one alert per setup per contract window (cooldown), plus a
-per-asset cooldown and an hourly cap; a Telegram health message when a feed
+per-asset cooldown, an hourly cap and a **per-window cap** (at most 2 alerts
+per 15-minute window, see 4); a Telegram health message when a feed
 disconnects or goes stale — naming the cause (missing key, timeout, …) on both
 sides (price feed *and* market feed), since either one stops every alert;
 trading-hours gating so you never get a false alert from a closed market.
@@ -322,6 +323,43 @@ last line of defence the engine downgrades any alert whose take profit would
 sit above the payout cap to "hold to expiry" instead of sending a dead
 instruction.
 
+### The scalp entry floor (setup B)
+
+Setup B takes a fixed **+12¢** scalp. An entry below 12¢ therefore has to
+nearly double to reach its target, and in the recorded journal that never
+happened - those alerts were dead entries that could only lose.
+
+`momentum.min_ask_cents` is that floor. The shipped config sets it to **12**
+on every asset (it used to be 3, i.e. "anything but a 0-2¢ market").
+
+| entry price | alerts | hits | P/L |
+|---|---|---|---|
+| ≤ 11¢ | 7 | 0 | -37¢ |
+| ≥ 12¢ | 11 | 10 | +101¢ |
+
+**This is an in-sample number.** The threshold was picked after looking at
+those 18 recorded momentum alerts, so it describes the sample, it does not
+prove an edge. The sensitivity sweep (fade off, no window cap) shows how flat
+and how noisy that sample is:
+
+| floor | alerts | P/L |
+|---|---|---|
+| 3¢ (old) | 22 | +53¢ |
+| 9¢ | 16 | +79¢ |
+| **12¢ (shipped)** | **15** | **+90¢** |
+| 15¢ | 14 | +78¢ |
+| 18¢ | 14 | +78¢ |
+| 20¢ | 13 | +97¢ |
+
+A 20¢ floor scored better than 12¢ - on two alerts less. The floor is a
+guard against structurally dead entries, not a parameter to be tuned to the
+optimum of a 100-alert sample, so 12¢ ships: it keeps most of the sample and
+does not hinge on a single observation.
+
+Note the shape of the setup at the floor: 12¢ in for 12¢ of profit is a 1:1
+bet, so the scalp needs a ~50 % hit rate to break even there (at the 40¢
+entry cap it is 1:3 and needs ~25 %). The recorded ≥12¢ entries hit 10 of 11.
+
 ### The dip take profit (setup A)
 
 Setup A (dip reversal) used to be the only setup without an exit: it was held
@@ -387,11 +425,63 @@ watch log like every other reason:
 fade: direction YES is not enabled for this setup
 ```
 
-The shipped configuration uses it to downgrade setup C: the recorded fades
-split clearly into a losing YES side (39 alerts, -281¢) and a NO side that
-was -85¢ over 23 alerts, so every fade trades the NO side only, and the three
-assets that lost every single fade (`xrp` 0/9, `sol` 0/8, `btc` 0/6) have the
-setup switched off entirely.
+The shipped configuration keeps the mechanism but goes one step further than a
+side switch: **every fade is switched off** (`enabled: false` on all nine
+assets). The official-settlement review of the recorded fades (see 7.2) is
+78 alerts, a 20.5 % hit rate against a 42.3 % break-even rate, and -443¢ -
+the setup lost more than the other two setups together.
+
+The `directions: ["NO"]` whitelist stays in every block, so switching a setup
+back on still trades the NO side only: NO 38 alerts / 28.9 % / -138¢ against
+YES 40 alerts / 12.5 % / -305¢. The code path is unchanged and still covered
+by the tests - `enabled: true` per asset brings the setup back.
+
+### The per-window alert cap
+
+`risk.max_alerts_per_window` limits how many alerts the bot may send in one
+15-minute window, across **all** assets; `risk.alert_window_s` (900) sets the
+length of that window. The windows are aligned to the epoch, so they start at
+:00, :15, :30 and :45 - the same quarters the Kalshi 15-minute contracts use.
+The shipped config sends **at most 2 alerts per window**.
+
+The cap is checked before the per-contract cooldown, so it is the outermost
+guard: when it is reached, every setup reports it in the watch log
+
+```text
+momentum: window cap reached (2 alerts per 15 min)
+```
+
+**What it is for:** alert fatigue. A feed glitch or a market-wide move fires
+every asset at once, and ten alerts in one quarter is unreadable - and it
+correlates the alerts with each other.
+
+**What it is not:** a profit rule. On the recorded journal the cap *costs*
+P/L, because the busiest windows turned out to be the profitable momentum
+clusters:
+
+| cap | alerts (shipped rules) | P/L |
+|---|---|---|
+| 0 (off) | 15 | +90¢ |
+| 1 | 10 | +57¢ |
+| **2 (shipped)** | **13** | **+66¢** |
+| 3 | 14 | +78¢ |
+| 4 | 15 | +90¢ |
+
+The shipped rules without the cap are 15 alerts and +90¢; with the cap they
+are 13 alerts and +66¢. The cap buys fewer, quieter alerts at a price of
+24¢ on this sample - a deliberate trade of paper P/L for readability.
+
+Two limits worth knowing:
+
+* **The cap is per machine.** The counter lives in the process and is seeded
+  from that machine's journal. A Windows bot and a mac13 bot each count on
+  their own, so together they can still send twice the number of alerts. Run
+  one bot if you want a hard global cap.
+* **A restart does not reset the counter**, but only for the window that is
+  running: at startup the bot counts the journal rows of the current window
+  and continues from there.
+
+`0` turns the cap off.
 
 ---
 
@@ -452,7 +542,9 @@ filters:
 
 `risk.per_asset_cooldown_s` (120 s) and `risk.max_alerts_per_hour` protect
 against feed glitches and keep two setups on the same contract from stacking
-up; `trading_hours.windows` gates the session (UTC by default).
+up; `risk.max_alerts_per_window` (2) caps the alerts per 15-minute window
+across all assets (see 4); `trading_hours.windows` gates the session (UTC by
+default).
 
 ### Keys that are easy to miss
 
@@ -468,6 +560,8 @@ up; `trading_hours.windows` gates the session (UTC by default).
 | `logging.alerts_csv` / `logging.record_file` / `logging.record_while_live` | Journal path, recorder path, and whether the raw feed is recorded while live. |
 | `telegram.allowed_chat_ids_env` | Name of the env var holding the allowed chat id(s). |
 | `<asset>.setups.<setup>.directions` | Optional whitelist of the trade directions a setup may use, e.g. `directions: ["NO"]`. Without the key both sides fire; an empty list trades neither side (see 4). |
+| `<asset>.setups.momentum.min_ask_cents` | Entry floor for the scalp. The shipped config uses `12`: the recorded entries below 12¢ never reached their +12¢ target (in-sample, see 4). |
+| `risk.max_alerts_per_window` / `risk.alert_window_s` | Cap on the alerts per window across **all** assets (`2` per `900` s in the shipped config, `0` = no cap). The windows are aligned to the contract quarters. The counter is per machine, not global (see 4). |
 
 ### Adding another 15-minute series (SPX, WTI, copper, …)
 
@@ -711,6 +805,27 @@ The same repair without restarting the bot (it backs the journal up first):
 ```powershell
 .\.venv\Scripts\python.exe scripts\claim_open_alerts_once.py
 ```
+
+### 7.6 Replaying the fade take profit (read-only)
+
+`scripts/tune_fade_tp.py` replays the real price path of the recorded fades
+and shows what a different take profit would have paid, split by side:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\tune_fade_tp.py
+```
+
+It works like 7.3 (same read-only Kalshi client, the journal is not touched)
+but it is direction aware: the candlestick feed has no NO ask, so the NO peak
+is derived as `100 - min(yes_bid.low)` - the same derivation the bot uses for
+`no_ask`, so it is off by at most 1¢.
+
+The result is why the fade was switched off rather than re-tuned: under the
+strict reading every take profit from 10¢ to 30¢ is negative on the NO side
+(-140¢ at best) and worse than holding to expiry (-128¢); under the wide
+reading 10¢ looks positive (+129¢) and 12¢ is flat (+8¢). Two readings that
+disagree cannot decide the question, and 38 of the 78 recorded fades were
+settled NO - the side the wide reading flatters. See 4.
 
 ---
 

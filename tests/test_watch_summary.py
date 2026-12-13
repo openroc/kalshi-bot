@@ -63,7 +63,9 @@ def test_watch_line_explains_every_setup(tmp_path, config):
     # Every enabled setup explains itself.
     assert "dip: YES ask 50c > 15c" in line
     assert "momentum: underlying moved" in line
-    assert "fade:" in line
+    # The fade is switched off in the shipped config, so it is not evaluated
+    # and has nothing to explain.
+    assert "fade:" not in line
 
 
 def test_watch_line_without_contract(tmp_path, config):

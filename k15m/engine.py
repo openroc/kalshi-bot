@@ -174,6 +174,12 @@ class Engine:
         self._fired_at: Dict[str, float] = {}          # asset|setup|ticker -> ts
         self._asset_last_alert: Dict[str, float] = {}  # asset -> ts
         self._asset_alert_times: Dict[str, List[float]] = {}
+        # Alerts per 15-minute window (the guard against an alert burst).
+        # The counter only lives in memory, so it is seeded from the
+        # journal at startup: a restart in the middle of a busy window
+        # must not hand out a fresh allowance.
+        self._window_alerts: Dict[int, int] = {}       # window bucket -> count
+        self._seed_window_counter()
         # Health messages are rate limited so a dead feed does not spam us.
         self._health_state: Dict[str, str] = {}
         self._health_last: Dict[str, float] = {}
@@ -366,6 +372,70 @@ class Engine:
         if not cfg.get("require_agreement", False):
             return True, move
         return abs(move) >= float(cfg.get("min_move_pct", 0.05)), move
+
+    # =================================================================
+    # the per-window alert cap
+    # =================================================================
+    def _window_seconds(self) -> float:
+        """Length of the alert window in seconds (900 = one 15-minute contract)."""
+        risk = self.config.get("risk", {}) or {}
+        return float(risk.get("alert_window_s", 900) or 900)
+
+    def _window_cap(self) -> int:
+        """Max alerts per window; 0 = unlimited."""
+        risk = self.config.get("risk", {}) or {}
+        return int(risk.get("max_alerts_per_window", 0) or 0)
+
+    def _window_bucket(self, now: float) -> int:
+        """
+        The window a timestamp belongs to.
+
+        The buckets are aligned to the epoch, so they start at :00, :15,
+        :30 and :45 - the same quarters the Kalshi 15-minute contracts
+        use.
+        """
+        return int(now // self._window_seconds())
+
+    def _window_count(self, now: float) -> int:
+        return self._window_alerts.get(self._window_bucket(now), 0)
+
+    def _window_ok(self, now: float) -> bool:
+        """Is there room for one more alert in this window?"""
+        cap = self._window_cap()
+        if cap <= 0:
+            return True
+        return self._window_count(now) < cap
+
+    def _count_window_alert(self, now: float) -> None:
+        bucket = self._window_bucket(now)
+        self._window_alerts[bucket] = self._window_alerts.get(bucket, 0) + 1
+
+    def _seed_window_counter(self) -> None:
+        """
+        Fill the counter of the current window from the journal.
+
+        The counter only lives in memory, so a restart would otherwise
+        hand out a fresh allowance in the middle of a busy window.  The
+        journal holds every alert that was fired, so the rows of the
+        current window are counted once at startup.
+
+        Note that this is per machine: the Windows bot and the mac13 bot
+        keep their own journals and their own counters, so together they
+        may still produce up to twice the configured number of alerts.
+        """
+        if self.logbook is None or self._window_cap() <= 0:
+            return
+        now = self.clock()
+        window_s = self._window_seconds()
+        start = self._window_bucket(now) * window_s
+        try:
+            count = self.logbook.count_since(start)
+        except Exception:  # noqa: BLE001 - a broken journal must not stop the bot
+            log.warning("could not seed the window alert counter", exc_info=True)
+            return
+        if count:
+            self._window_alerts[self._window_bucket(now)] = count
+            log.info("window alert counter seeded from the journal: %d alert(s) so far", count)
 
     # =================================================================
     # cooldown
@@ -648,6 +718,14 @@ class Engine:
                     reasons[setup] = "COMEX futures disagree"
                     continue
 
+                # ---- cap: at most N alerts per window -------------------
+                if not self._window_ok(now):
+                    reasons[setup] = (
+                        f"window cap reached ({self._window_cap()} alerts per "
+                        f"{int(self._window_seconds() // 60)} min)"
+                    )
+                    continue
+
                 # ---- cooldown --------------------------------------------
                 if not self._cooldown_ok(asset, setup, contract.ticker, now):
                     reasons[setup] = "cooldown (already alerted on this contract)"
@@ -764,6 +842,8 @@ class Engine:
         times = [t for t in self._asset_alert_times.get(asset, []) if t >= cutoff]
         times.append(now)
         self._asset_alert_times[asset] = times
+        # The alert also counts towards the per-window cap.
+        self._count_window_alert(now)
 
         tp_target = candidate.tp_target
         tp_cents = candidate.take_profit_cents
