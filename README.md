@@ -670,24 +670,37 @@ The recorder is **on by default** (`logging.record_while_live: true` in
 It records in **live and paper mode** alike (both go through the same
 loop), and the path is relative to the working directory - so each
 machine writes its own `logs/session.jsonl`.
-It records two event kinds:
+It records three event kinds:
 
 | Event | What it holds | Why a replay needs it |
 |---|---|---|
-| `pyth` | asset, timestamp, price | the price path the setups react to |
+| `pyth` | asset, price, `price_ts` (the publish time) | the price path the setups react to |
 | `market` | ticker, target price, yes/no bid+ask, volume | the **quote**, so the replay can evaluate the entry filters (entry floor, ask band, window cap) |
+| `tick` | `eval_ts` (the time the live loop evaluated) | the **evaluation point** - a replay evaluates here and only here |
+
+The `tick` marker is what makes a replay equal to the live run. The live
+loop evaluates once per second with the quotes it has on screen at that
+moment; without the marker a replay has to evaluate on every recorded
+event, which happens when a price was *published* - a fraction of a second
+earlier. Measured on the Windows recording: the quote jumped from 8¢ to 13¢
+within 0.36 s, so the old replay entered at 8¢ where the live bot entered
+at 13¢, and the alert itself moved by minutes. The recorder writes the
+marker after the quotes of that pass and before the evaluation, so a replay
+sees exactly what was on screen.
 
 The file is kept small on purpose:
 
 - price ticks are downsampled to **one per asset per second** (the raw feed
   pushes up to 20 ticks/s, which would be ~700 MB/day for nine assets; the
   full-resolution history still lands in `data/price_<asset>.csv`);
-- a market snapshot is written **only when the quote changed**.
+- a market snapshot is written **only when the quote changed**;
+- one `tick` line per second (about 6 MB/day).
 
-That lands at roughly **3 MB/hour (~74 MB/day)** - measured on mac13 with
-all nine assets, not an estimate. It grows without bound and is not
-rotated, so delete or move `logs/session.jsonl` when the disk gets
-tight. `logs/` is not in git.
+That lands at roughly **3 MB/hour (~74 MB/day)** before the tick markers
+were added, and a bit more with them - measured on mac13 with all nine
+assets, not an estimate. It grows without bound and is not rotated, so
+delete or move `logs/session.jsonl` when the disk gets tight. `logs/` is
+not in git.
 
 **Replay it under another config** - this is the whole point:
 
@@ -696,20 +709,31 @@ tight. `logs/` is not in git.
 ./.venv/bin/python -m k15m.main --mode replay \
     --replay logs/session.jsonl \
     --config config-threshold-test.yaml \
-    --logbook logs/replay-threshold-test.csv
+    --logbook logs/replay-threshold-test.csv \
+    --log-file ""
 ```
 
-Two things to get right:
+Three things to get right:
 
 - **always pass `--logbook`.** Without it the replay writes into the live
   journal (`logging.alerts_csv`) and mixes test alerts into the real record.
   Point it at a throwaway file, then compare that file with
   `scripts/report_pnl.py`.
+- **pass `--log-file ""`.** The replay otherwise writes into the same
+  rotating log file as the running bot, and afterwards you cannot tell the
+  two apart. An empty value keeps the output on the console only.
 - **the replay only exercises the entry filters.** What is recorded is
   price + quote; the take-profit, the exit alert and the window-cap cost
   are not in the file, so the replay cannot tell you what a threshold
   change would have done to those. It answers "would this alert have
   fired at all, and at what entry price".
+
+A recording made **before** the tick markers existed has none of them. The
+replay notices that and falls back to the old behaviour (it evaluates on
+every recorded event) and says so in the log - the entry prices of such a
+replay can differ from the live run. A file that was started before the
+upgrade and continued afterwards is replayed in the old mode up to the
+first tick marker and in the exact mode from there on.
 
 The same file can be replayed many times, once per candidate config. That
 makes a threshold decision cheap to check - but it does **not** make the

@@ -471,6 +471,13 @@ async def run_live(args: argparse.Namespace) -> int:
                     if tickers:
                         stream.set_subscriptions(tickers)
 
+                    # Mark the evaluation point in the recording.  It goes
+                    # after the market snapshots of this pass and before the
+                    # evaluation, so a replay sees exactly the quotes that
+                    # are on screen right now.
+                    if recorder:
+                        recorder.tick(now)
+
                     await engine.tick(now)
                     await engine.check_open_alerts(now)
                     await engine.check_health(now)
@@ -542,7 +549,22 @@ async def run_replay(args: argparse.Namespace) -> int:
     log.info("replaying %d events from %s", len(events), args.replay)
     driver = ReplayDriver(engine, events)
     fired = await driver.run()
-    log.info("replay finished: %d alerts", len(fired))
+    log.info("replay finished: %d alerts (%d evaluations, %s mode)",
+             len(fired), driver.evaluations, driver.mode)
+    if driver.legacy_evaluations:
+        log.warning(
+            "%d evaluations came from a part of the recording without tick "
+            "markers - those were made before the recorder wrote them, and "
+            "their entry prices can differ from the live run.",
+            driver.legacy_evaluations,
+        )
+    if driver.mode == "legacy":
+        log.warning(
+            "this recording has no tick markers - it was made before the "
+            "recorder wrote them.  A legacy replay evaluates on every "
+            "recorded event, so the entry prices can differ from the live "
+            "run.  Record a new session to get an exact replay.",
+        )
     print(f"\nreplay finished: {len(fired)} alerts, journal at {logbook.path}")
     return 0
 

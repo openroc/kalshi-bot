@@ -13,10 +13,25 @@ Two parts:
 
 Record format (one JSON object per line):
 
-    {"ts": 1765300000.0, "type": "pyth",   "asset": "gold", "price": 2650.5}
+    {"ts": 1765300000.0, "type": "pyth",   "asset": "gold", "price": 2650.5,
+     "price_ts": 1765299999.8}
     {"ts": 1765300000.0, "type": "market", "asset": "gold", "ticker": "KXGOLD15M-...",
      "target_price": 2651.0, "yes_bid": 8, "yes_ask": 10, "no_bid": 90, "no_ask": 10,
      "open_time": 1765299600.0, "close_time": 1765300500.0}
+    {"ts": 1765300000.0, "type": "tick",   "eval_ts": 1765299999.9}
+
+``ts`` is always the wall-clock time the line was written, so the lines of a
+session file stay in the order the bot saw them.  ``price_ts`` keeps the
+original publish time of a Pyth price and ``eval_ts`` keeps the timestamp the
+live loop evaluated the setups at - those two are the only times the decision
+logic ever looks at.
+
+The ``tick`` line is the important one: it marks one pass of the live
+evaluation loop.  A replay evaluates **only** on tick lines, so it uses the
+same quotes the live bot had on screen at that moment.  Without it a replay
+has to evaluate on every recorded event, which happens at the moment a price
+was published - a fraction of a second earlier than the live loop ran, and
+that is enough to move the entry price by several cents.
 
 ``synthesize_session`` writes a small, deterministic demo session so you can
 try the replay mode immediately, before you have recorded any real data.
@@ -52,6 +67,10 @@ class Recorder:
     * a market snapshot is written **only when the quote actually
       changed**.  The loop runs every second, but a quote moves a few
       times a minute, so the recorded file stays in the tens of MB/day.
+
+    Every line carries the wall-clock time it was written (``ts``).  The
+    times the decision logic cares about travel next to it: ``price_ts``
+    for a price, ``eval_ts`` for an evaluation pass.
     """
 
     #: One price tick per asset and second is enough for a replay.
@@ -64,6 +83,21 @@ class Recorder:
         self._count = 0
         self._last_pyth_ts: Dict[str, float] = {}
         self._last_market: Dict[str, tuple] = {}
+        self._last_write_ts = 0.0
+
+    def _now(self) -> float:
+        """
+        Wall-clock time for the next line.
+
+        Never goes backwards, even when the system clock is nudged by NTP:
+        the replay sorts the file by ``ts``, and a line that sorts in the
+        wrong place would be applied at the wrong moment.
+        """
+        ts = time.time()
+        if ts < self._last_write_ts:
+            ts = self._last_write_ts
+        self._last_write_ts = ts
+        return ts
 
     def write(self, event: Dict[str, Any]) -> None:
         self._fh.write(json.dumps(event, separators=(",", ":")) + "\n")
@@ -77,7 +111,17 @@ class Recorder:
         if last is not None and (ts - last) < self.PYTH_MIN_INTERVAL_S:
             return
         self._last_pyth_ts[asset] = ts
-        self.write({"ts": round(ts, 3), "type": "pyth", "asset": asset, "price": float(price)})
+        self.write(
+            {
+                "ts": round(self._now(), 3),
+                "type": "pyth",
+                "asset": asset,
+                "price": float(price),
+                # The publish time is what the live bot puts into the price
+                # series - it must survive the recording unchanged.
+                "price_ts": round(ts, 3),
+            }
+        )
 
     def market(self, asset: str, contract: Contract) -> None:
         snapshot = (
@@ -94,7 +138,7 @@ class Recorder:
         self._last_market[asset] = snapshot
         self.write(
             {
-                "ts": round(time.time(), 3),
+                "ts": round(self._now(), 3),
                 "type": "market",
                 "asset": asset,
                 "ticker": contract.ticker,
@@ -108,6 +152,22 @@ class Recorder:
                 "open_time": contract.open_time,
                 "close_time": contract.close_time,
                 "volume": contract.volume,
+            }
+        )
+
+    def tick(self, ts: float) -> None:
+        """
+        Mark one pass of the live evaluation loop.
+
+        The live loop writes this *after* the market snapshots of the same
+        pass and *before* it evaluates the setups, so a replay sees the
+        quotes exactly as the live bot had them when it decided.
+        """
+        self.write(
+            {
+                "ts": round(self._now(), 3),
+                "type": "tick",
+                "eval_ts": round(float(ts), 3),
             }
         )
 
@@ -142,15 +202,50 @@ def load_events(path: str | Path) -> List[Dict[str, Any]]:
 
 
 class ReplayDriver:
-    """Replays a recorded session through the engine."""
+    """
+    Replays a recorded session through the engine.
+
+    Two modes:
+
+    * **tick mode** (a recording that contains ``tick`` markers):  the
+      engine is evaluated *only* on the tick markers, with the timestamp
+      the live loop used.  This reproduces the live run, because the live
+      loop evaluates once per second with the quotes it had on screen at
+      that moment.
+    * **legacy mode** (a recording from before the tick markers existed):
+      every recorded event triggers an evaluation at the event's own
+      timestamp.  That is close to the live behaviour but not identical -
+      the quotes can be a fraction of a second older than they were on
+      screen, so the entry price of an alert can differ.
+
+    A file that starts out legacy and gets tick markers later (a bot that
+    was restarted after an upgrade) replays the old part in legacy mode
+    and the new part in tick mode - the switch happens at the first tick
+    marker, so nothing is lost.
+    """
 
     def __init__(self, engine: Engine, events: Iterable[Dict[str, Any]]) -> None:
         self.engine = engine
         self.events = list(events)
         self.alerts = 0
+        self.fired: List[Any] = []
+        #: "tick" once a tick marker was seen, "legacy" before that.
+        self.mode = "legacy"
+        self.evaluations = 0
+        #: Evaluations that came from a recording without tick markers.
+        self.legacy_evaluations = 0
+
+    async def _evaluate(self, ts: float) -> None:
+        """One evaluation pass - the same two calls the live loop makes."""
+        result = await self.engine.tick(ts)
+        if result:
+            self.alerts += len(result)
+            self.fired.extend(result)
+        await self.engine.check_open_alerts(ts)
+        self.evaluations += 1
 
     async def run(self) -> List[Any]:
-        fired = []
+        tick_mode = False
         for event in self.events:
             ts = float(event.get("ts", 0))
             kind = event.get("type")
@@ -164,7 +259,10 @@ class ReplayDriver:
                 if series is None:
                     series = PriceSeries()
                     self.engine.series[asset] = series
-                series.add(ts, float(price))
+                # The live bot puts the *publish* time into the price
+                # series; ``price_ts`` carries it, older files only have
+                # the timestamp of the line itself.
+                series.add(float(event.get("price_ts", ts)), float(price))
 
             elif kind == "market":
                 asset = str(event.get("asset"))
@@ -189,12 +287,18 @@ class ReplayDriver:
                 contract.updated_ts = ts
                 self.engine.set_contract(asset, contract)
 
-            result = await self.engine.tick(ts)
-            if result:
-                self.alerts += len(result)
-                fired.extend(result)
-            await self.engine.check_open_alerts(ts)
-        return fired
+            elif kind == "tick":
+                # The evaluation point of the live loop.
+                tick_mode = True
+                self.mode = "tick"
+                await self._evaluate(float(event.get("eval_ts", ts)))
+                continue
+
+            if not tick_mode:
+                # Legacy recording: evaluate on every event.
+                self.legacy_evaluations += 1
+                await self._evaluate(ts)
+        return self.fired
 
 
 # --------------------------------------------------------------- synthetic
@@ -222,7 +326,6 @@ def synthesize_session(
     start_ts = start_ts if start_ts is not None else time.time() - windows * 900
     bases = {"gold": 2650.0, "silver": 41.0}
     targets = {"gold": 2651.0, "silver": 41.05}
-    rng = random.Random(seed)
 
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -233,66 +336,82 @@ def synthesize_session(
         for w in range(windows):
             win_start = start_ts + w * 900
             win_end = win_start + 900
-            for asset in assets:
-                base = bases.get(asset, 100.0)
-                target = targets.get(asset, base + 0.01)
-                ticker = f"{asset.upper()}15M-DEMO-{w:02d}-15"
+            # One noise stream per asset keeps the demo deterministic no
+            # matter in which order the events end up in the file.
+            rngs = {a: random.Random(f"{seed}-{a}-{w}") for a in assets}
 
-                # --- contract events (every 10 seconds) ------------------
-                for offset in range(0, 900, 10):
-                    ts = win_start + offset
+            for offset in range(0, 900):
+                ts = win_start + offset
+                for asset in assets:
+                    base = bases.get(asset, 100.0)
+                    target = targets.get(asset, base + 0.01)
+                    ticker = f"{asset.upper()}15M-DEMO-{w:02d}-15"
                     minutes_left = (win_end - ts) / 60.0
-                    if minutes_left > 10:
-                        yes_ask = 55
-                    elif minutes_left > 6:
-                        yes_ask = 12
-                    elif minutes_left > 4:
-                        yes_ask = 10
-                    else:
-                        yes_ask = 30
-                    emit(
-                        {
-                            "ts": round(ts, 3),
-                            "type": "market",
-                            "asset": asset,
-                            "ticker": ticker,
-                            "event_ticker": f"{ticker}-EVENT",
-                            "series_ticker": f"{asset.upper()}15M",
-                            "target_price": target,
-                            "yes_bid": max(0, yes_ask - 2),
-                            "yes_ask": yes_ask,
-                            "no_bid": max(0, 100 - yes_ask - 2),
-                            "no_ask": max(0, 100 - yes_ask),
-                            "open_time": win_start,
-                            "close_time": win_end,
-                            "volume": 1000,
-                        }
-                    )
 
-                # --- price path (every 5 seconds) ------------------------
-                low = target * (1 - 0.0019)     # ~0.19% below the target
-                for offset in range(0, 900, 5):
-                    ts = win_start + offset
-                    minutes_left = (win_end - ts) / 60.0
-                    if minutes_left > 9:
-                        price = target * (1 + 0.0004)
-                    elif minutes_left > 6:
-                        # sliding down towards the low
-                        frac = (9 - minutes_left) / 3.0
-                        price = target * (1 + 0.0004) + (low - target * (1 + 0.0004)) * frac
-                    elif minutes_left > 4:
-                        # bouncing back up, still below the target
-                        frac = (6 - minutes_left) / 2.0
-                        price = low + (target * 0.9997 - low) * frac
-                    else:
-                        price = target * (1 + 0.0006)
-                    price += rng.uniform(-0.0004, 0.0004) * target
-                    emit(
-                        {
-                            "ts": round(ts, 3),
-                            "type": "pyth",
-                            "asset": asset,
-                            "price": round(price, 4),
-                        }
-                    )
+                    # --- quote snapshot (every 10 seconds) --------------
+                    if offset % 10 == 0:
+                        if minutes_left > 10:
+                            yes_ask = 55
+                        elif minutes_left > 6:
+                            yes_ask = 12
+                        elif minutes_left > 4:
+                            yes_ask = 10
+                        else:
+                            yes_ask = 30
+                        emit(
+                            {
+                                "ts": round(ts, 3),
+                                "type": "market",
+                                "asset": asset,
+                                "ticker": ticker,
+                                "event_ticker": f"{ticker}-EVENT",
+                                "series_ticker": f"{asset.upper()}15M",
+                                "target_price": target,
+                                "yes_bid": max(0, yes_ask - 2),
+                                "yes_ask": yes_ask,
+                                "no_bid": max(0, 100 - yes_ask - 2),
+                                "no_ask": max(0, 100 - yes_ask),
+                                "open_time": win_start,
+                                "close_time": win_end,
+                                "volume": 1000,
+                            }
+                        )
+
+                    # --- price path (every 5 seconds) --------------------
+                    if offset % 5 == 0:
+                        low = target * (1 - 0.0019)     # ~0.19% below the target
+                        if minutes_left > 9:
+                            price = target * (1 + 0.0004)
+                        elif minutes_left > 6:
+                            # sliding down towards the low
+                            frac = (9 - minutes_left) / 3.0
+                            price = target * (1 + 0.0004) + (low - target * (1 + 0.0004)) * frac
+                        elif minutes_left > 4:
+                            # bouncing back up, still below the target
+                            frac = (6 - minutes_left) / 2.0
+                            price = low + (target * 0.9997 - low) * frac
+                        else:
+                            price = target * (1 + 0.0006)
+                        price += rngs[asset].uniform(-0.0004, 0.0004) * target
+                        emit(
+                            {
+                                "ts": round(ts, 3),
+                                "type": "pyth",
+                                "asset": asset,
+                                "price": round(price, 4),
+                                "price_ts": round(ts, 3),
+                            }
+                        )
+
+                # --- the evaluation point of the live loop ---------
+                # One tick per second for all assets, written after the
+                # quotes and prices of that second - exactly like the
+                # live loop does it.
+                emit(
+                    {
+                        "ts": round(ts, 3),
+                        "type": "tick",
+                        "eval_ts": round(ts, 3),
+                    }
+                )
     return p

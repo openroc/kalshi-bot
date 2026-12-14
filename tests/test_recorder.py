@@ -96,3 +96,41 @@ def test_the_recorded_file_stays_readable(tmp_path, contract):
 
     events = load_events(path)
     assert [e["type"] for e in events] == ["pyth", "market"]
+
+
+def test_tick_marker_keeps_the_evaluation_time(tmp_path):
+    path = tmp_path / "rec.jsonl"
+    recorder = Recorder(path)
+    recorder.tick(1234.5)
+    recorder.close()
+
+    event = _lines(path)[0]
+    assert event["type"] == "tick"
+    # The live loop evaluates with the timestamp it captured at the top of
+    # the pass - the replay has to use exactly that one.
+    assert event["eval_ts"] == 1234.5
+
+
+def test_pyth_event_keeps_the_publish_timestamp(tmp_path):
+    path = tmp_path / "rec.jsonl"
+    recorder = Recorder(path)
+    recorder.pyth("gold", 1000.0, 2650.0)
+    recorder.close()
+
+    event = _lines(path)[0]
+    assert event["price_ts"] == 1000.0
+    # The line itself is stamped with the time it was written, which is
+    # later than the moment the price was published.
+    assert event["ts"] >= 1000.0
+
+
+def test_the_tick_marker_comes_after_the_quotes_of_the_same_pass(tmp_path, contract):
+    path = tmp_path / "rec.jsonl"
+    recorder = Recorder(path)
+    recorder.market("gold", contract)
+    recorder.tick(1000.0)
+    recorder.close()
+
+    # The replay applies the quotes first and evaluates afterwards - that
+    # is the order the live loop uses as well.
+    assert [e["type"] for e in _lines(path)] == ["market", "tick"]
