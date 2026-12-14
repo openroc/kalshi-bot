@@ -1,0 +1,98 @@
+"""
+The recorder has to stay usable on a machine that runs for weeks.
+
+A Pyth feed pushes up to 20 ticks/s and the evaluation loop runs every
+second, so a naive recorder would write hundreds of MB per day.  These
+tests pin the two rules that keep the file small:
+
+* one price tick per asset and second,
+* one market snapshot per quote change.
+"""
+
+from __future__ import annotations
+
+import json
+
+from k15m.replay import Recorder, load_events
+
+
+def _lines(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+
+def test_pyth_ticks_are_downsampled_to_one_per_second(tmp_path):
+    path = tmp_path / "rec.jsonl"
+    recorder = Recorder(path)
+    # 20 ticks per second, like a fast Pyth feed.
+    for i in range(200):
+        recorder.pyth("gold", 1000.0 + i * 0.05, 2650.0 + i)
+    recorder.close()
+
+    events = [e for e in _lines(path) if e["type"] == "pyth"]
+    # 200 ticks over 10 seconds -> at most one per second.
+    assert len(events) <= 11
+    assert len(events) >= 9
+
+
+def test_pyth_downsampling_is_per_asset(tmp_path):
+    path = tmp_path / "rec.jsonl"
+    recorder = Recorder(path)
+    recorder.pyth("gold", 1000.0, 2650.0)
+    recorder.pyth("silver", 1000.0, 42.0)
+    recorder.close()
+
+    events = [e for e in _lines(path) if e["type"] == "pyth"]
+    assert len(events) == 2
+    assert {e["asset"] for e in events} == {"gold", "silver"}
+
+
+def test_market_snapshot_is_written_only_when_the_quote_changes(tmp_path, contract):
+    path = tmp_path / "rec.jsonl"
+    recorder = Recorder(path)
+    for _ in range(30):  # the loop runs every second, the quote never moves
+        recorder.market("gold", contract)
+    recorder.close()
+
+    events = [e for e in _lines(path) if e["type"] == "market"]
+    assert len(events) == 1
+
+
+def test_market_snapshot_is_written_when_the_quote_moves(tmp_path, contract):
+    path = tmp_path / "rec.jsonl"
+    recorder = Recorder(path)
+    recorder.market("gold", contract)
+    contract.yes_ask = 12
+    recorder.market("gold", contract)
+    contract.no_ask = 90
+    recorder.market("gold", contract)
+    recorder.close()
+
+    events = [e for e in _lines(path) if e["type"] == "market"]
+    assert len(events) == 3
+    assert [e["yes_ask"] for e in events] == [10, 12, 12]
+    assert [e["no_ask"] for e in events] == [92, 92, 90]
+
+
+def test_market_snapshot_carries_what_a_replay_needs(tmp_path, contract):
+    path = tmp_path / "rec.jsonl"
+    recorder = Recorder(path)
+    recorder.market("gold", contract)
+    recorder.close()
+
+    event = _lines(path)[0]
+    for field in ("ticker", "target_price", "yes_bid", "yes_ask", "no_bid", "no_ask",
+                  "open_time", "close_time", "volume", "asset"):
+        assert field in event, f"a replay cannot rebuild the quote without {field}"
+    assert event["target_price"] == 2651.0
+    assert event["yes_ask"] == 10
+
+
+def test_the_recorded_file_stays_readable(tmp_path, contract):
+    path = tmp_path / "rec.jsonl"
+    recorder = Recorder(path)
+    recorder.pyth("gold", 1000.0, 2650.0)
+    recorder.market("gold", contract)
+    recorder.close()
+
+    events = load_events(path)
+    assert [e["type"] for e in events] == ["pyth", "market"]

@@ -459,6 +459,12 @@ async def run_live(args: argparse.Namespace) -> int:
                     for asset, manager in managers.items():
                         if manager.current:
                             engine.set_contract(asset, manager.current)
+                            # The recorder needs the Kalshi quote as well:
+                            # a replay that only knows the price cannot
+                            # evaluate the entry filters.  The recorder
+                            # itself drops a snapshot that did not change.
+                            if recorder:
+                                recorder.market(asset, manager.current)
                         engine.kalshi_status[asset] = manager.status_reason
                     engine.kalshi_error = client.last_error
                     tickers = {m.ticker for m in managers.values() if m.current}

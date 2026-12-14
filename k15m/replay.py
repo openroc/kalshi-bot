@@ -40,13 +40,30 @@ log = logging.getLogger("k15m.replay")
 
 # ------------------------------------------------------------------ record
 class Recorder:
-    """Append-only JSONL writer for the raw feed."""
+    """
+    Append-only JSONL writer for the raw feed.
+
+    Two things keep the file usable on a machine that runs for weeks:
+
+    * the price ticks are **downsampled to one per second per asset**.  A
+      Pyth feed pushes up to 20 ticks/s, which would be ~700 MB/day for
+      nine assets; the bot itself only looks at the price every few
+      seconds, and the full resolution stays in ``data/price_<asset>.csv``.
+    * a market snapshot is written **only when the quote actually
+      changed**.  The loop runs every second, but a quote moves a few
+      times a minute, so the recorded file stays in the tens of MB/day.
+    """
+
+    #: One price tick per asset and second is enough for a replay.
+    PYTH_MIN_INTERVAL_S = 1.0
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._fh = self.path.open("a", encoding="utf-8")
         self._count = 0
+        self._last_pyth_ts: Dict[str, float] = {}
+        self._last_market: Dict[str, tuple] = {}
 
     def write(self, event: Dict[str, Any]) -> None:
         self._fh.write(json.dumps(event, separators=(",", ":")) + "\n")
@@ -55,9 +72,26 @@ class Recorder:
             self._fh.flush()
 
     def pyth(self, asset: str, ts: float, price: float) -> None:
-        self.write({"ts": round(float(ts), 3), "type": "pyth", "asset": asset, "price": float(price)})
+        ts = float(ts)
+        last = self._last_pyth_ts.get(asset)
+        if last is not None and (ts - last) < self.PYTH_MIN_INTERVAL_S:
+            return
+        self._last_pyth_ts[asset] = ts
+        self.write({"ts": round(ts, 3), "type": "pyth", "asset": asset, "price": float(price)})
 
     def market(self, asset: str, contract: Contract) -> None:
+        snapshot = (
+            contract.ticker,
+            contract.target_price,
+            contract.yes_bid,
+            contract.yes_ask,
+            contract.no_bid,
+            contract.no_ask,
+            contract.volume,
+        )
+        if self._last_market.get(asset) == snapshot:
+            return
+        self._last_market[asset] = snapshot
         self.write(
             {
                 "ts": round(time.time(), 3),

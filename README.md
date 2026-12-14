@@ -658,6 +658,62 @@ setup is "too small - do not tune". The number of days is a property of
 the files you feed in, not of the setup - so quote the files with the
 numbers. See 7.7 for the full output.
 
+### Testing a threshold change without waiting for new alerts (the recorder)
+
+Waiting for real alerts to test a new threshold takes days. The recorder
+removes the wait: while the bot runs it writes the raw feed to a JSONL
+file, and a replay of that file runs the *same* engine against a *different*
+config.
+
+The recorder is **on by default** (`logging.record_while_live: true` in
+`config.yaml`, path `logging.record_file`, default `logs/session.jsonl`).
+It records two event kinds:
+
+| Event | What it holds | Why a replay needs it |
+|---|---|---|
+| `pyth` | asset, timestamp, price | the price path the setups react to |
+| `market` | ticker, target price, yes/no bid+ask, volume | the **quote**, so the replay can evaluate the entry filters (entry floor, ask band, window cap) |
+
+The file is kept small on purpose:
+
+- price ticks are downsampled to **one per asset per second** (the raw feed
+  pushes up to 20 ticks/s, which would be ~700 MB/day for nine assets; the
+  full-resolution history still lands in `data/price_<asset>.csv`);
+- a market snapshot is written **only when the quote changed**.
+
+That lands at roughly 2 MB/hour, ~50 MB/day. It grows without bound, so
+rotate or delete `logs/session.jsonl` if the disk gets tight (see 13).
+`logs/` is not in git.
+
+**Replay it under another config** - this is the whole point:
+
+```bash
+# the recorded file from the live bot
+./.venv/bin/python -m k15m.main --mode replay \
+    --replay logs/session.jsonl \
+    --config config-threshold-test.yaml \
+    --logbook logs/replay-threshold-test.csv
+```
+
+Two things to get right:
+
+- **always pass `--logbook`.** Without it the replay writes into the live
+  journal (`logging.alerts_csv`) and mixes test alerts into the real record.
+  Point it at a throwaway file, then compare that file with
+  `scripts/report_pnl.py`.
+- **the replay only exercises the entry filters.** What is recorded is
+  price + quote; the take-profit, the exit alert and the window-cap cost
+  are not in the file, so the replay cannot tell you what a threshold
+  change would have done to those. It answers "would this alert have
+  fired at all, and at what entry price".
+
+The same file can be replayed many times, once per candidate config. That
+makes a threshold decision cheap to check - but it does **not** make the
+sample larger: it is one recording, so a config that only produces alerts
+in a rare window still has few alerts. Judge the result with the same
+sample gate as a live journal (4), and treat a replay as evidence about
+the *entry* rules only.
+
 ---
 
 ## 5. Telegram commands (your chat id only)

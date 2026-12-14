@@ -1000,5 +1000,11 @@ logging:
   archive_include_open: true
   # Where the archives go.  Empty = the "archive" folder next to the journal.
   archive_dir: ""
-  # Also write raw feed to disk while live
-  record_while_live: false
+  # Also write raw feed to disk while live.  On by default now: the file
+  # lets you replay the recorded feed later under a *different* config
+  # ("python -m k15m.main --mode replay --replay logs/session.jsonl
+  # --config other.yaml --logbook logs/replay.csv"), which is how a
+  # threshold change can be tested without waiting for new live alerts.
+  # The file grows continuously (~2 MB/hour, ~50 MB/day) and lives in
+  # logs/, which is not in git.
+  record_while_live: true
