@@ -667,6 +667,9 @@ config.
 
 The recorder is **on by default** (`logging.record_while_live: true` in
 `config.yaml`, path `logging.record_file`, default `logs/session.jsonl`).
+It records in **live and paper mode** alike (both go through the same
+loop), and the path is relative to the working directory - so each
+machine writes its own `logs/session.jsonl`.
 It records two event kinds:
 
 | Event | What it holds | Why a replay needs it |
