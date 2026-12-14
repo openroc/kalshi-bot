@@ -1005,6 +1005,8 @@ logging:
   # ("python -m k15m.main --mode replay --replay logs/session.jsonl
   # --config other.yaml --logbook logs/replay.csv"), which is how a
   # threshold change can be tested without waiting for new live alerts.
-  # The file grows continuously (~2 MB/hour, ~50 MB/day) and lives in
-  # logs/, which is not in git.
+  # The file grows continuously (measured on mac13: ~3 MB/hour, ~74 MB/day
+  # for nine assets) and lives in logs/, which is not in git.  It is not
+  # rotated - delete or move logs/session.jsonl yourself when the disk
+  # gets tight.
   record_while_live: true

@@ -681,9 +681,10 @@ The file is kept small on purpose:
   full-resolution history still lands in `data/price_<asset>.csv`);
 - a market snapshot is written **only when the quote changed**.
 
-That lands at roughly 2 MB/hour, ~50 MB/day. It grows without bound, so
-rotate or delete `logs/session.jsonl` if the disk gets tight (see 13).
-`logs/` is not in git.
+That lands at roughly **3 MB/hour (~74 MB/day)** - measured on mac13 with
+all nine assets, not an estimate. It grows without bound and is not
+rotated, so delete or move `logs/session.jsonl` when the disk gets
+tight. `logs/` is not in git.
 
 **Replay it under another config** - this is the whole point:
 
