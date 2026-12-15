@@ -111,6 +111,42 @@ def test_tick_marker_keeps_the_evaluation_time(tmp_path):
     assert event["eval_ts"] == 1234.5
 
 
+def test_the_tick_marker_carries_the_prices_of_the_pass(tmp_path):
+    path = tmp_path / "rec.jsonl"
+    recorder = Recorder(path)
+    recorder.tick(
+        1234.5,
+        {
+            "w": [45.0, 60.0],
+            "px": {"gold": [2650.5, 1234.4, 2650.4, 2649.9, 2641.0]},
+        },
+    )
+    recorder.close()
+
+    event = _lines(path)[0]
+    # The windows the setups measured and the prices they measured them
+    # from - that is what makes the replay decide on the same numbers.
+    assert event["w"] == [45.0, 60.0]
+    row = event["px"]["gold"]
+    assert row[0] == 2650.5     # the price the setup saw
+    assert row[1] == 1234.4     # the time it was published
+    assert row[2] == 2650.4     # the price the move is measured from
+    assert row[3] == 2649.9     # the price at the start of the 45 s window
+    assert row[4] == 2641.0     # the price at the start of the 60 s window
+
+
+def test_a_tick_marker_without_prices_stays_without_prices(tmp_path):
+    """An older recording must still replay - it is just less exact."""
+    path = tmp_path / "rec.jsonl"
+    recorder = Recorder(path)
+    recorder.tick(1234.5)
+    recorder.close()
+
+    event = _lines(path)[0]
+    assert event["type"] == "tick"
+    assert "px" not in event
+
+
 def test_pyth_event_keeps_the_publish_timestamp(tmp_path):
     path = tmp_path / "rec.jsonl"
     recorder = Recorder(path)

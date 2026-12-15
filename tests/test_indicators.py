@@ -30,6 +30,62 @@ def test_min_since():
     assert series.min_since(15) == 9.0
 
 
+# ------------------------------------------------- the pinned (live) prices
+def test_the_pinned_window_inputs_decide_the_pct_change():
+    """The live run measured this pair - the replay has to use it as well."""
+    series = series_from([(100, 100.0), (160, 101.0)])
+    series.set_window_inputs(60, 110.0, 100.0)
+    assert abs(series.pct_change(60, 160) - 10.0) < 1e-9
+
+
+def test_a_pinned_window_without_a_start_price_has_no_move():
+    series = series_from([(100, 100.0), (160, 101.0)])
+    series.set_window_inputs(60, 110.0, None)
+    assert series.pct_change(60, 160) is None
+
+
+def test_the_pinned_tick_wins_over_a_newer_recorded_tick():
+    """A tick recorded after the decision must not change it."""
+    series = series_from([(100, 100.0), (200, 200.0)])
+    series.set_override(190.0, 190.0)
+    assert series.last_price() == 190.0
+    assert series.last_ts() == 190.0
+
+
+def test_the_pinned_tick_keeps_the_feed_age():
+    series = series_from([(100, 100.0), (150, 200.0)])
+    series.set_override(150.0, 200.0)
+    assert series.stale_seconds(160.0) == 10.0
+
+
+def test_the_pinned_tick_does_not_move_the_settlement_price():
+    """An alert is settled with the price at its close time."""
+    series = series_from([(100, 100.0), (200, 200.0)])
+    series.set_override(190.0, 190.0)
+    # The tick at 200 is newer than the close time, the one at 100 is the
+    # newest that is old enough - and the pinned tick must not change that.
+    assert series.price_at_or_before(190.0) == 100.0
+
+
+def test_the_pinned_window_low_counts_for_the_bounce():
+    series = series_from([(100, 100.0), (130, 90.0), (160, 95.0)])
+    assert series.min_since(100.0, 160.0) == 90.0
+    # The sampled ticks never saw 80 - the live run did.
+    series.set_window_low(60.0, 80.0, 120.0)
+    assert series.min_since(100.0, 160.0) == 80.0
+
+
+def test_clearing_the_pins_gives_the_series_back():
+    series = series_from([(100, 100.0), (200, 200.0)])
+    series.set_override(190.0, 190.0)
+    series.set_window_inputs(60, 190.0, 100.0)
+    series.set_window_low(60.0, 80.0, 120.0)
+    series.clear_pins()
+    assert series.last_price() == 200.0
+    assert series.pct_change(60, 200) == 100.0
+    assert series.min_since(100.0, 200.0) == 100.0
+
+
 def test_ema_needs_enough_data():
     assert ema([1, 2, 3], 5) is None
     value = ema([1.0] * 10, 5)

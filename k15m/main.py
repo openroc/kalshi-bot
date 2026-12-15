@@ -30,7 +30,12 @@ from .kalshi import KalshiClient, KalshiStream, MarketBook, ContractManager
 from .logbook import Logbook
 from .macro import ComexProvider, DxyProvider, EconomicCalendar
 from .pyth import PythFeed
-from .replay import Recorder, ReplayDriver, load_events, synthesize_session
+from .replay import (
+    Recorder,
+    ReplayDriver,
+    load_events,
+    synthesize_session,
+)
 from .settings_store import FILTER_ALIASES, SETUP_ALIASES, SETTING_ALIASES, SettingsStore
 
 log = logging.getLogger("k15m.main")
@@ -475,10 +480,18 @@ async def run_live(args: argparse.Namespace) -> int:
                     # after the market snapshots of this pass and before the
                     # evaluation, so a replay sees exactly the quotes that
                     # are on screen right now.
-                    if recorder:
-                        recorder.tick(now)
-
+                    #
+                    # The prices go with it: the recorder samples the feed
+                    # to one tick per second, so without them a replay
+                    # would decide on a price that is up to a second older
+                    # than the one used here.  The snapshot is written
+                    # after the evaluation, because the engine freezes the
+                    # prices of the pass while it evaluates - the marker
+                    # then carries exactly the numbers the decision was
+                    # made on.
                     await engine.tick(now)
+                    if recorder:
+                        recorder.tick(now, engine.price_snapshot())
                     await engine.check_open_alerts(now)
                     await engine.check_health(now)
 
@@ -564,6 +577,29 @@ async def run_replay(args: argparse.Namespace) -> int:
             "recorder wrote them.  A legacy replay evaluates on every "
             "recorded event, so the entry prices can differ from the live "
             "run.  Record a new session to get an exact replay.",
+        )
+    if driver.ticks_without_prices:
+        log.error(
+            "%d tick markers carry no prices - they were made before the "
+            "recorder wrote them.  Those passes are decided on the "
+            "one-second sample in the file instead of on the price the "
+            "live bot used, so an alert can sit one tick earlier or later.  "
+            "This replay is NOT exact.",
+            driver.ticks_without_prices,
+        )
+    if driver.malformed_prices:
+        log.error(
+            "%d price payloads could not be read - the recording is damaged "
+            "or was written by a different version.  This replay is NOT exact.",
+            driver.malformed_prices,
+        )
+    enabled = engine.enabled_filters()
+    if enabled:
+        log.warning(
+            "the filters %s are enabled - a replay rebuilds their inputs "
+            "from the sampled price series, so they can disagree with the "
+            "live run.",
+            ", ".join(enabled),
         )
     print(f"\nreplay finished: {len(fired)} alerts, journal at {logbook.path}")
     return 0

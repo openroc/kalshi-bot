@@ -18,7 +18,9 @@ Record format (one JSON object per line):
     {"ts": 1765300000.0, "type": "market", "asset": "gold", "ticker": "KXGOLD15M-...",
      "target_price": 2651.0, "yes_bid": 8, "yes_ask": 10, "no_bid": 90, "no_ask": 10,
      "open_time": 1765299600.0, "close_time": 1765300500.0}
-    {"ts": 1765300000.0, "type": "tick",   "eval_ts": 1765299999.9}
+    {"ts": 1765300000.0, "type": "tick",   "eval_ts": 1765299999.9,
+     "w": [45.0, 60.0],
+     "px": {"gold": [2650.5, 1765299999.8, 2650.4, 2649.9, 2641.0]}}
 
 ``ts`` is always the wall-clock time the line was written, so the lines of a
 session file stay in the order the bot saw them.  ``price_ts`` keeps the
@@ -32,6 +34,33 @@ same quotes the live bot had on screen at that moment.  Without it a replay
 has to evaluate on every recorded event, which happens at the moment a price
 was published - a fraction of a second earlier than the live loop ran, and
 that is enough to move the entry price by several cents.
+
+``px`` carries the prices the live bot looked at during that pass, per asset:
+
+    "w":  [45.0, 60.0],
+    "px": {"gold": [2650.5, 1765299999.8, 2650.4, 2649.9, 2641.0]}
+
+``w`` are the look-back windows the setups measured (the dip setup reads
+``bounce_window_s``, the momentum setup ``window_s``).  The row of an
+asset holds
+
+    [price, price_ts, current, past_of_window_0, past_of_window_1, ...]
+
+``price`` is the price the setup saw, ``price_ts`` its publish time,
+``current`` is the price the move is measured from and the ``past``
+values are the price at the start of every window.  The recorder
+samples the feed to one tick per second and the feed's own clock runs
+about a second ahead of the bot's, so without ``px`` a replay would
+decide on prices that are up to a second older than the ones the live
+bot used - which is enough to move an alert one tick later.
+
+``lo`` is optional and only written when a setup measures its bounce
+off the low of a window (``min_bounce_from_low``):
+
+    "lo": {"gold": {"60.0": [2641.0, 1765299999.4]}}
+
+Tick lines without ``px`` (older recordings) still replay, they are
+just less exact - and the replay says so.
 
 ``synthesize_session`` writes a small, deterministic demo session so you can
 try the replay mode immediately, before you have recorded any real data.
@@ -51,6 +80,11 @@ from .indicators import PriceSeries
 from .kalshi import Contract
 
 log = logging.getLogger("k15m.replay")
+
+#: The look-back windows the demo session reports - the ones the config
+#: uses for the momentum setup (``window_s``) and the dip setup
+#: (``bounce_window_s``).
+WINDOWS = (45.0, 60.0)
 
 
 # ------------------------------------------------------------------ record
@@ -155,21 +189,41 @@ class Recorder:
             }
         )
 
-    def tick(self, ts: float) -> None:
+    def tick(self, ts: float, prices: Optional[Dict[str, Any]] = None) -> None:
         """
         Mark one pass of the live evaluation loop.
 
         The live loop writes this *after* the market snapshots of the same
-        pass and *before* it evaluates the setups, so a replay sees the
-        quotes exactly as the live bot had them when it decided.
+        pass and *after* it evaluated the setups, so a replay sees
+        exactly the quotes that were on screen and exactly the prices
+        the decision was made on.
+
+        ``prices`` is the price snapshot of the same pass (see
+        ``Engine.price_snapshot``).  It is what makes the replay decide on
+        the same prices as the live run instead of on the one-second
+        sample the recorder keeps.
+
+        The snapshot is written as it is - ``w`` (the look-back windows),
+        ``px`` (the prices per asset) and ``lo`` (the window lows) are
+        fields of the tick line, not one field inside another.
         """
-        self.write(
-            {
-                "ts": round(self._now(), 3),
-                "type": "tick",
-                "eval_ts": round(float(ts), 3),
-            }
-        )
+        event: Dict[str, Any] = {
+            "ts": round(self._now(), 3),
+            "type": "tick",
+            "eval_ts": round(float(ts), 3),
+        }
+        if prices:
+            if "px" in prices or "w" in prices:
+                if prices.get("w"):
+                    event["w"] = list(prices["w"])
+                if prices.get("px"):
+                    event["px"] = prices["px"]
+                if prices.get("lo"):
+                    event["lo"] = prices["lo"]
+            else:
+                # A plain map of asset -> price row.
+                event["px"] = prices
+        self.write(event)
 
     def close(self) -> None:
         try:
@@ -222,6 +276,11 @@ class ReplayDriver:
     was restarted after an upgrade) replays the old part in legacy mode
     and the new part in tick mode - the switch happens at the first tick
     marker, so nothing is lost.
+
+    A tick marker that carries ``px`` also carries the prices the live
+    bot looked at.  The replay puts them back into the price series
+    before it evaluates, so the current price and the price at the start
+    of every look-back window are the ones the live run used.
     """
 
     def __init__(self, engine: Engine, events: Iterable[Dict[str, Any]]) -> None:
@@ -234,6 +293,13 @@ class ReplayDriver:
         self.evaluations = 0
         #: Evaluations that came from a recording without tick markers.
         self.legacy_evaluations = 0
+        #: Tick markers that did not carry the live prices.
+        self.ticks_without_prices = 0
+        #: Tick markers whose prices could not be read.
+        self.malformed_prices = 0
+        # The prices of a tick marker are pinned into the series by the
+        # driver - the engine must not freeze its own on top of them.
+        self.engine.freeze_prices = False
 
     async def _evaluate(self, ts: float) -> None:
         """One evaluation pass - the same two calls the live loop makes."""
@@ -243,6 +309,62 @@ class ReplayDriver:
             self.fired.extend(result)
         await self.engine.check_open_alerts(ts)
         self.evaluations += 1
+
+    def _apply_prices(self, payload: Any) -> None:
+        """
+        Put the prices of the live run back into the price series.
+
+        The payload of a tick marker holds, per asset, the price the
+        setup saw, the price the move is measured from and the price at
+        the start of every look-back window.  They are pinned into the
+        series, so the replay measures exactly what the live run
+        measured - down to the last digit.
+
+        A marker without prices is a fidelity problem, not a detail: the
+        replay then decides on the one-second sample in the file, which
+        is up to a second older than the price the live bot used.
+        """
+        for series in self.engine.series.values():
+            series.clear_pins()
+        if not isinstance(payload, dict) or not payload.get("px"):
+            self.ticks_without_prices += 1
+            return
+
+        windows: List[float] = []
+        for window in payload.get("w") or []:
+            try:
+                windows.append(float(window))
+            except (TypeError, ValueError):
+                self.malformed_prices += 1
+        lows = payload.get("lo") or {}
+
+        for asset, row in (payload.get("px") or {}).items():
+            if not isinstance(row, (list, tuple)) or len(row) < 3 + len(windows):
+                self.malformed_prices += 1
+                continue
+            try:
+                price = float(row[0])
+                price_ts = float(row[1])
+                current = None if row[2] is None else float(row[2])
+                pasts = [
+                    None if past is None else float(past)
+                    for past in row[3: 3 + len(windows)]
+                ]
+            except (TypeError, ValueError):
+                self.malformed_prices += 1
+                continue
+            series = self.engine.series.get(asset)
+            if series is None:
+                series = PriceSeries()
+                self.engine.series[asset] = series
+            series.set_override(price_ts, price)
+            for window, past in zip(windows, pasts):
+                series.set_window_inputs(window, current, past)
+            for window, low in (lows.get(asset) or {}).items():
+                try:
+                    series.set_window_low(float(window), float(low[0]), float(low[1]))
+                except (TypeError, ValueError, IndexError, KeyError):
+                    self.malformed_prices += 1
 
     async def run(self) -> List[Any]:
         tick_mode = False
@@ -291,6 +413,7 @@ class ReplayDriver:
                 # The evaluation point of the live loop.
                 tick_mode = True
                 self.mode = "tick"
+                self._apply_prices(event)
                 await self._evaluate(float(event.get("eval_ts", ts)))
                 continue
 
@@ -329,6 +452,11 @@ def synthesize_session(
 
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
+    #: The newest price of every asset and the low since the last tick.
+    cur_price: Dict[str, tuple] = {}
+    #: The price path of every asset - the tick payload needs the price
+    #: at the start of every look-back window.
+    history: Dict[str, List[tuple]] = {}
     with p.open("w", encoding="utf-8") as fh:
         def emit(event: Dict[str, Any]) -> None:
             fh.write(json.dumps(event, separators=(",", ":")) + "\n")
@@ -402,16 +530,52 @@ def synthesize_session(
                                 "price_ts": round(ts, 3),
                             }
                         )
+                        # Remember it for the tick payload below: the live
+                        # loop reports the price it has on screen and the
+                        # price at the start of every look-back window.
+                        cur_price[asset] = (ts, price)
+                        history.setdefault(asset, []).append((ts, price))
 
                 # --- the evaluation point of the live loop ---------
                 # One tick per second for all assets, written after the
                 # quotes and prices of that second - exactly like the
-                # live loop does it.
+                # live loop does it.  The payload carries the prices the
+                # live bot would have on screen right now: the price it
+                # sees, the price the move is measured from and the price
+                # at the start of every look-back window.
+                px: Dict[str, Any] = {}
+                lo: Dict[str, Any] = {}
+                for asset in assets:
+                    if asset not in cur_price:
+                        continue
+                    price_ts, price = cur_price[asset]
+                    points = history.get(asset, [])
+                    row: List[Any] = [round(price, 6), round(price_ts, 3), round(price, 6)]
+                    for window in WINDOWS:
+                        past = None
+                        for point_ts, point_price in points:
+                            if point_ts <= ts - window:
+                                past = (point_price, point_ts)
+                        row.append(None if past is None else round(past[0], 6))
+                    px[asset] = row
+                    # The low of the last minute - only needed when a setup
+                    # measures its bounce off the low of a window.
+                    low = None
+                    for point_ts, point_price in points:
+                        if point_ts < ts - max(WINDOWS):
+                            continue
+                        if low is None or point_price < low[0]:
+                            low = (point_price, point_ts)
+                    if low is not None:
+                        lo[asset] = {str(max(WINDOWS)): [round(low[0], 6), round(low[1], 3)]}
                 emit(
                     {
                         "ts": round(ts, 3),
                         "type": "tick",
                         "eval_ts": round(ts, 3),
+                        "w": list(WINDOWS),
+                        "px": px,
+                        "lo": lo,
                     }
                 )
     return p

@@ -676,7 +676,7 @@ It records three event kinds:
 |---|---|---|
 | `pyth` | asset, price, `price_ts` (the publish time) | the price path the setups react to |
 | `market` | ticker, target price, yes/no bid+ask, volume | the **quote**, so the replay can evaluate the entry filters (entry floor, ask band, window cap) |
-| `tick` | `eval_ts` (the time the live loop evaluated) | the **evaluation point** - a replay evaluates here and only here |
+| `tick` | `eval_ts` (the time the live loop evaluated), `w` + `px` (the prices the decision was made on) | the **evaluation point** - a replay evaluates here and only here - and the **prices** it decides on |
 
 The `tick` marker is what makes a replay equal to the live run. The live
 loop evaluates once per second with the quotes it has on screen at that
@@ -685,8 +685,37 @@ event, which happens when a price was *published* - a fraction of a second
 earlier. Measured on the Windows recording: the quote jumped from 8¢ to 13¢
 within 0.36 s, so the old replay entered at 8¢ where the live bot entered
 at 13¢, and the alert itself moved by minutes. The recorder writes the
-marker after the quotes of that pass and before the evaluation, so a replay
+marker after the quotes of that pass and after the evaluation, so a replay
 sees exactly what was on screen.
+
+**The marker also carries the prices.** The recorded price path is sampled
+to one tick per asset per second, while the Pyth feed itself pushes up to 20
+ticks per second and runs about one second ahead of the bot's clock - so a
+replay that rebuilds the price path from the file decides on prices that are
+up to a second older than the ones the live bot used, which is enough to
+move an alert one tick later. The live run therefore *freezes* the prices
+of a pass before it evaluates the setups and writes them into the marker:
+
+```json
+{"ts": 1765300000.0, "type": "tick", "eval_ts": 1765299999.9,
+ "w": [45.0, 60.0],
+ "px": {"btc": [46964.15, 1765300000.8, 46964.15, 46910.4, 46880.2]},
+ "lo": {"btc": {"60.0": [46880.2, 1765299960.1]}}}
+```
+
+- `w` - the look-back windows the setups measured (`bounce_window_s` of the
+  dip setup, `window_s` of the momentum setup);
+- `px` - per asset: the price the setup saw, the time it was published, the
+  price the move is measured from, and the price at the start of every
+  window of `w`;
+- `lo` - per asset and window: the lowest point of the window (only written
+  when a setup measures its bounce off that low).
+
+The replay pins exactly these numbers into the price series before it
+evaluates, so it measures the same move the live run measured - down to the
+last digit. Freezing the prices in the live run itself is what makes this
+possible: a price tick that arrives in the middle of a pass can no longer
+change the decision half way through it.
 
 The file is kept small on purpose:
 
@@ -734,6 +763,24 @@ every recorded event) and says so in the log - the entry prices of such a
 replay can differ from the live run. A file that was started before the
 upgrade and continued afterwards is replayed in the old mode up to the
 first tick marker and in the exact mode from there on.
+
+A tick marker **without** the prices (a recording made between the two
+changes) is the same kind of problem: the replay then decides on the
+sampled price path instead of on the price the live bot used, so an alert
+can sit one tick earlier or later. The replay counts those markers and
+logs an **ERROR** ("This replay is NOT exact.") - it does not pass such a
+replay off as an exact one. The same goes for a price payload that cannot
+be read (a damaged file or one written by another version).
+
+Two things are still *not* rebuilt exactly by a replay:
+
+- the **filters** that are switched on (`trend`, `correlation`, `dxy`) read
+  bars and minute returns that are derived from the sampled price path.
+  The replay says so in the log when such a filter is enabled.
+- the **exit** side (take profit, stop loss) is not in the file at all.
+
+Everything else - the entry price, the entry time and the decision itself -
+is replayed on the numbers the live bot decided on.
 
 The same file can be replayed many times, once per candidate config. That
 makes a threshold decision cheap to check - but it does **not** make the

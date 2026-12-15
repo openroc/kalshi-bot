@@ -168,6 +168,11 @@ class Engine:
         self.feeds: Dict[str, Any] = feeds if feeds is not None else {}
         self.dry_run = dry_run
         self.clock = clock
+        # Live mode freezes the prices of a pass before it evaluates the
+        # setups, so the recording holds exactly the numbers the decision
+        # was made on.  A replay gets those numbers from the tick marker
+        # instead and must not freeze its own.
+        self.freeze_prices = True
 
         # Odds history per asset (used by the momentum setup).
         self.odds: Dict[str, OddsHistory] = {
@@ -220,6 +225,9 @@ class Engine:
         # websocket feed updates those in place, and a REST snapshot of a
         # claimed alert would overwrite the fresh prices of a live alert.
         self._claim_contracts: Dict[str, Contract] = {}
+        # The prices of the last evaluation pass - the payload a tick
+        # marker carries (see ``price_snapshot``).
+        self._snapshot: Dict[str, Any] = {"w": [], "px": {}}
 
     # =================================================================
     # helpers
@@ -764,13 +772,100 @@ class Engine:
         )
 
     # =================================================================
+    # the prices a pass decides on
+    def decision_windows(self) -> List[float]:
+        """
+        The look-back windows the setups read on every pass.
+
+        The dip setup measures the net move over ``bounce_window_s``, the
+        momentum setup over ``window_s``.  The recorder has to write the
+        price at the start of every one of these windows, so a replay can
+        measure exactly the move the live run measured.
+        """
+        out: set = set()
+        for asset in self.assets:
+            for setup in ("dip", "momentum"):
+                if not self.config.setup_enabled(asset, setup):
+                    continue
+                s = self.effective_settings(asset, setup)
+                if setup == "dip":
+                    out.add(round(float(s.get("bounce_window_s", 60)), 6))
+                else:
+                    out.add(round(float(s.get("window_s", 45)), 6))
+        return sorted(out)
+
+    def _needs_window_lows(self) -> bool:
+        """True when a setup measures its bounce off the low of a window."""
+        for asset in self.assets:
+            if not self.config.setup_enabled(asset, "dip"):
+                continue
+            if bool(self.effective_settings(asset, "dip").get("min_bounce_from_low", True)):
+                return True
+        return False
+
+    def capture_prices(
+        self,
+        asset: str,
+        series: PriceSeries,
+        now: float,
+        windows: List[float],
+        lows_needed: bool = False,
+    ) -> None:
+        """
+        Freeze the prices this pass decides on, and write them down.
+
+        The values are pinned into the series, so the setups read exactly
+        what ends up in the recording: a price tick that arrives in the
+        middle of the evaluation can no longer change the decision half
+        way through.  The recording keeps
+
+            [price, price_ts, current, past_of_window_0, ...]
+
+        per asset - the price the setup saw, the time of that price, the
+        price the move is measured from and the price at the start of
+        every look-back window.
+        """
+        newest = series.last()
+        if newest is None:
+            return
+        current, _ = series.pct_change_inputs(windows[0], now) if windows else (
+            series.price_at_or_before(now),
+            None,
+        )
+        if current is None:
+            current = newest.price
+        pasts = [series.price_at_or_before(now - w) for w in windows]
+        series.set_override(newest.ts, newest.price)
+        for window, past in zip(windows, pasts):
+            series.set_window_inputs(window, current, past)
+        row: List[Any] = [newest.price, newest.ts, current]
+        row.extend(pasts)
+        self._snapshot.setdefault("px", {})[asset] = row
+        if lows_needed:
+            lows: Dict[str, List[float]] = {}
+            for window in windows:
+                point = series.min_point_since(now - window, now)
+                if point is not None:
+                    lows[str(window)] = [point.price, point.ts]
+            if lows:
+                self._snapshot.setdefault("lo", {})[asset] = lows
+
+    def price_snapshot(self) -> Dict[str, Any]:
+        """The prices of the last pass - the payload of a tick marker."""
+        return self._snapshot
+
+    def enabled_filters(self) -> List[str]:
+        """The filters that are switched on (they are not part of a replay)."""
+        return [name for name in ("trend", "correlation", "dxy") if self.config.filter_enabled(name)]
+
+    # =================================================================
     # main evaluation
     # =================================================================
     async def tick(self, now: Optional[float] = None) -> List[Candidate]:
         """
         One evaluation pass.  Returns the list of candidates that fired.
 
-        Called once per second by the live loop and once per recorded event
+        Called once per second by the live loop and once per tick marker
         by the replay driver.
         """
         now = now if now is not None else self.clock()
@@ -781,6 +876,16 @@ class Engine:
         risk = self.config.get("risk", {}) or {}
         min_volume = int(risk.get("min_contract_volume", 0) or 0)
 
+        # The prices of this pass.  They are frozen before the setups
+        # read them, so the recording holds exactly the numbers the
+        # decision was made on.
+        windows = self.decision_windows()
+        lows_needed = self._needs_window_lows()
+        self._snapshot = {"w": windows, "px": {}}
+        if self.freeze_prices:
+            for series in self.series.values():
+                series.clear_pins()
+
         for asset in self.assets:
             contract = self.contracts.get(asset)
             series = self.series.get(asset)
@@ -789,6 +894,10 @@ class Engine:
             reasons: Dict[str, str] = {}
             self._watch_reasons[asset] = reasons
             self._watch_notes.pop(asset, None)
+            # Freeze the prices of this asset - even when it is not
+            # evaluated below, so a replay sees the same feed age.
+            if series is not None and self.freeze_prices:
+                self.capture_prices(asset, series, now, windows, lows_needed)
             if contract is None or series is None:
                 self._watch_notes[asset] = (
                     (self.kalshi_status.get(asset) or "no contract discovered yet")
