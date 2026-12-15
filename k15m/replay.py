@@ -152,6 +152,23 @@ class Recorder:
         if self._count % 100 == 0:
             self._fh.flush()
 
+    def flush(self) -> None:
+        """
+        Push the buffered lines to the file.
+
+        The lines that carry a decision - the quote snapshots and the tick
+        markers - are flushed right away.  A flush every hundred lines
+        leaves up to a minute of the recording in the buffer, and the pass
+        where an alert fired can be in there: a recording that stops right
+        after an alert would not replay it.  The sampled price lines keep
+        the hundred-line flush; they are sampled anyway and the full
+        resolution is kept in ``data/price_<asset>.csv``.
+        """
+        try:
+            self._fh.flush()
+        except OSError:
+            pass
+
     def pyth(self, asset: str, ts: float, price: float) -> None:
         ts = float(ts)
         last = self._last_pyth_ts.get(asset)
@@ -201,6 +218,10 @@ class Recorder:
                 "volume": contract.volume,
             }
         )
+        # The quote has to be on disk before the tick marker of the same
+        # pass: the marker tells the replay to evaluate, and the replay
+        # needs the quotes of that pass to evaluate with.
+        self.flush()
 
     def tick(self, ts: float, prices: Optional[Dict[str, Any]] = None) -> None:
         """
@@ -245,6 +266,9 @@ class Recorder:
                 # A plain map of asset -> price row.
                 event["px"] = prices
         self.write(event)
+        # The marker is the pass the replay evaluates, and it may be the
+        # pass where an alert fired: it goes to disk right away.
+        self.flush()
 
     def close(self) -> None:
         try:

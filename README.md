@@ -740,7 +740,23 @@ What that buys, measured on the real bot (2026-12-15):
   two alerts**, and every field of the journal - ticker, direction, entry
   ask, take profit, price at alert, minutes left, odds and the full reason
   text - was **identical**, including the alert timestamp and the minutes
-  left.
+  left;
+- the live bot with the **production thresholds** fired a `dip` alert on btc
+  at `11:40:37` (entry ask 11c, price `45198.06389965`, reason *"bounce
+  0.102% over 60s"*), and the replay of that recording fired **the same
+  alert** with **every one of the 21 journal fields identical** - ticker,
+  direction, entry ask, take profit, price at alert, minutes left, odds,
+  the timestamp and the whole reason text.
+
+One thing to know about the recording: the lines that carry a decision -
+the quote snapshots and the tick markers - are **flushed to the file right
+away**. A flush every hundred lines would leave up to a minute in the
+buffer, and the pass where an alert fired can be in there: a recording
+that stops right after an alert would not replay it. (That is not
+hypothetical - it is exactly what happened when the first attempt to
+reconcile the `11:40:37` alert came back empty.) The sampled price lines
+keep the hundred-line flush; they are sampled anyway and the full
+resolution is kept in `data/price_<asset>.csv`.
 
 The file is kept small on purpose:
 

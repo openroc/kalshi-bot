@@ -164,6 +164,23 @@ def test_the_tick_marker_of_a_pass_sorts_after_the_quotes_of_that_pass(tmp_path,
     assert [e["type"] for e in events] == ["market", "tick"]
 
 
+def test_the_decision_lines_are_on_disk_right_away(tmp_path, contract):
+    """
+    A flush every hundred lines leaves the last minute in the buffer.
+
+    The pass where an alert fired can be in there, and a recording that
+    stops right after an alert would not replay it.
+    """
+    path = tmp_path / "rec.jsonl"
+    recorder = Recorder(path)
+    recorder.market("gold", contract)
+    recorder.tick(1234.5)
+    # No close() here: the lines have to be in the file already.
+    text = path.read_text(encoding="utf-8")
+    assert '"type":"market"' in text
+    assert '"type":"tick"' in text
+
+
 def test_the_tick_marker_carries_the_prices_of_the_pass(tmp_path):
     path = tmp_path / "rec.jsonl"
     recorder = Recorder(path)
