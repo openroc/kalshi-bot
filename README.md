@@ -726,10 +726,20 @@ The file is kept small on purpose:
 - one `tick` line per second (about 6 MB/day).
 
 That lands at roughly **3 MB/hour (~74 MB/day)** before the tick markers
-were added, and a bit more with them - measured on mac13 with all nine
-assets, not an estimate. It grows without bound and is not rotated, so
-delete or move `logs/session.jsonl` when the disk gets tight. `logs/` is
-not in git.
+were added, and more with them - measured on mac13 with all nine assets
+(2026-12-15), not an estimate:
+
+| Part | Per hour | Per day |
+|---|---|---|
+| `pyth` (sampled prices) | 3.2 MB | 77 MB |
+| `tick` (markers **with the prices**) | 2.7 MB | 64 MB |
+| `market` (quote snapshots) | 0.9 MB | 21 MB |
+| **total** | **6.7 MB** | **161 MB** |
+
+A tick line with the price payload of nine assets is about 750 bytes. The
+file grows without bound and is not rotated, so delete or move
+`logs/session.jsonl` when the disk gets tight - with 15 GiB free that is
+about 100 days. `logs/` is not in git.
 
 **Replay it under another config** - this is the whole point:
 

@@ -75,6 +75,14 @@ def test_the_pinned_window_low_counts_for_the_bounce():
     assert series.min_since(100.0, 160.0) == 80.0
 
 
+def test_the_pinned_window_low_survives_the_float_arithmetic():
+    """The window length is a difference of two timestamps - it is never exact."""
+    now = 1797302400.081
+    series = series_from([(now - 60, 90.0), (now, 95.0)])
+    series.set_window_low(60.0, 80.0, now - 30)
+    assert series.min_since(now - 60.0, now) == 80.0
+
+
 def test_clearing_the_pins_gives_the_series_back():
     series = series_from([(100, 100.0), (200, 200.0)])
     series.set_override(190.0, 190.0)

@@ -210,9 +210,31 @@ class PriceSeries:
                 best = override.price
         # The lowest tick of the window, as the live run saw it.
         if until is not None:
-            pinned = self._window_lows.get(round(until - ts, 6))
+            pinned = self._window_low(round(until - ts, 6))
             if pinned is not None and (best is None or pinned[0] < best):
                 best = pinned[0]
+        return best
+
+    def _window_low(self, window_s: float) -> Optional[Tuple[float, float]]:
+        """
+        The pinned low of a window of that length.
+
+        The window length is the difference of two timestamps, so it can
+        be a hair off the value the window was pinned with (the
+        timestamps are around 1.8e9, where one ULP is 2.4e-7).  A pinned
+        low that is missed silently would make the replay measure a
+        different bounce, so the lookup tolerates that.
+        """
+        exact = self._window_lows.get(round(window_s, 6))
+        if exact is not None:
+            return exact
+        best: Optional[Tuple[float, float]] = None
+        best_delta = 0.001
+        for key, value in self._window_lows.items():
+            delta = abs(key - window_s)
+            if delta <= best_delta:
+                best_delta = delta
+                best = value
         return best
 
     def max_since(self, ts: float, until: Optional[float] = None) -> Optional[float]:
