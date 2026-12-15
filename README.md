@@ -717,11 +717,13 @@ last digit. Freezing the prices in the live run itself is what makes this
 possible: a price tick that arrives in the middle of a pass can no longer
 change the decision half way through it.
 
-The clock of the marker is kept at microsecond precision (`eval_ts`), because
-the replay runs on it. Rounding it to milliseconds would move the replayed
-"now" up to half a millisecond away from the live "now" - the alert would be
-stamped a fraction of a millisecond off and the "what am I watching" summary
-could fire on another pass than it did live.
+The clock of the marker is kept exactly as the live loop had it
+(`eval_ts`), because the replay runs on it. Rounding it to milliseconds
+would move the replayed "now" up to half a millisecond away from the live
+"now" - the alert would be stamped a fraction of a millisecond off and the
+"what am I watching" summary could fire on another pass than it did live.
+Rounding it to microseconds still loses a rounding step (about 240 ns at
+this magnitude), so the marker stores the timestamp unchanged.
 
 What that buys, measured on the real bot (2026-12-15):
 
@@ -732,7 +734,13 @@ What that buys, measured on the real bot (2026-12-15):
 - over a 170-second window the replay printed the same "what am I watching"
   line as the live run for **every** pass - price, odds, minutes left and the
   full reason text including its percentages - with no line missing and no
-  line added.
+  line added;
+- a paper run with a deliberately loose threshold (btc and eth, `move_pct`
+  0.02) fired two alerts; the replay of the same recording fired **the same
+  two alerts**, and every field of the journal - ticker, direction, entry
+  ask, take profit, price at alert, minutes left, odds and the full reason
+  text - was **identical**, including the alert timestamp and the minutes
+  left.
 
 The file is kept small on purpose:
 
