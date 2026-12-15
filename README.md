@@ -746,7 +746,23 @@ What that buys, measured on the real bot (2026-12-15):
   0.102% over 60s"*), and the replay of that recording fired **the same
   alert** with **every one of the 21 journal fields identical** - ticker,
   direction, entry ask, take profit, price at alert, minutes left, odds,
-  the timestamp and the whole reason text.
+  the timestamp and the whole reason text;
+- the **live bot on mac13** (real Kalshi quotes, production thresholds) fired a
+  `dip` alert on btc at `11:40:37.174921` on ticker
+  `KXBTC15M-26DEC142245-45` (entry ask 11c, price `45200.38077619`, reason
+  *"bounce 0.101% over 60s"*) - the same market minute as the alert above,
+  from a different host - and the replay of that recording fired **the same
+  alert** with every one of the 21 journal fields identical, including the
+  alert timestamp `1797306037.174921` and the minutes left
+  `4.380417982737224`;
+- that replay was then run again with the **currently deployed code** and
+  produced a journal **byte-identical** to the one from the run before the
+  last deployment, so the flush change below moved no field.
+
+Two honest limits: the replay does not backfill the settlement - the
+`settlement_price`, `outcome` and `pnl_cents` of a live row are written later
+by the settlement tool, not by the alert itself - and one reproduced alert per
+host is one reproduced path, not a proof over every asset, setup and filter.
 
 One thing to know about the recording: the lines that carry a decision -
 the quote snapshots and the tick markers - are **flushed to the file right
