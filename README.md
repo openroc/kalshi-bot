@@ -723,6 +723,17 @@ the replay runs on it. Rounding it to milliseconds would move the replayed
 stamped a fraction of a millisecond off and the "what am I watching" summary
 could fire on another pass than it did live.
 
+What that buys, measured on the real bot (2026-12-15):
+
+- the live run fired a `dip` alert on btc at `10:55:49.999021` (entry ask 5c,
+  price `45317.72140402`, reason *"bounce 0.111% over 60s"*), and the replay
+  of the same recording fired **the same alert** with the same ticker, the
+  same entry ask, the same price and the same reason;
+- over a 170-second window the replay printed the same "what am I watching"
+  line as the live run for **every** pass - price, odds, minutes left and the
+  full reason text including its percentages - with no line missing and no
+  line added.
+
 The file is kept small on purpose:
 
 - price ticks are downsampled to **one per asset per second** (the raw feed
