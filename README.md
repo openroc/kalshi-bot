@@ -757,9 +757,9 @@ were added, and more with them - measured on mac13 with all nine assets
 | Part | Per hour | Per day |
 |---|---|---|
 | `pyth` (sampled prices) | 3.2 MB | 77 MB |
-| `tick` (markers **with the prices**) | 2.7 MB | 64 MB |
-| `market` (quote snapshots) | 0.9 MB | 21 MB |
-| **total** | **6.7 MB** | **161 MB** |
+| `tick` (markers **with the prices**) | 2.6 MB | 61 MB |
+| `market` (quote snapshots) | 0.8 MB | 20 MB |
+| **total** | **6.5 MB** | **157 MB** |
 
 A tick line with the price payload of nine assets is about 750 bytes. The
 file grows without bound and is not rotated, so delete or move
