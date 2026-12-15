@@ -111,6 +111,20 @@ def test_tick_marker_keeps_the_evaluation_time(tmp_path):
     assert event["eval_ts"] == 1234.5
 
 
+def test_the_tick_marker_keeps_the_microsecond_of_the_live_pass(tmp_path):
+    """The replay runs on this clock - it may not be rounded to milliseconds."""
+    path = tmp_path / "rec.jsonl"
+    recorder = Recorder(path)
+    recorder.tick(1797303349.999021)
+    recorder.close()
+
+    event = _lines(path)[0]
+    # Rounding to milliseconds would move the replayed "now" up to half a
+    # millisecond away from the live "now": the alert would be stamped off
+    # and the log throttle could fire on another pass than it did live.
+    assert event["eval_ts"] == 1797303349.999021
+
+
 def test_the_tick_marker_carries_the_prices_of_the_pass(tmp_path):
     path = tmp_path / "rec.jsonl"
     recorder = Recorder(path)

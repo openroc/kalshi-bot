@@ -717,6 +717,12 @@ last digit. Freezing the prices in the live run itself is what makes this
 possible: a price tick that arrives in the middle of a pass can no longer
 change the decision half way through it.
 
+The clock of the marker is kept at microsecond precision (`eval_ts`), because
+the replay runs on it. Rounding it to milliseconds would move the replayed
+"now" up to half a millisecond away from the live "now" - the alert would be
+stamped a fraction of a millisecond off and the "what am I watching" summary
+could fire on another pass than it did live.
+
 The file is kept small on purpose:
 
 - price ticks are downsampled to **one per asset per second** (the raw feed
