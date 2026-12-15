@@ -220,16 +220,18 @@ class Recorder:
         ``px`` (the prices per asset) and ``lo`` (the window lows) are
         fields of the tick line, not one field inside another.
         """
-        # The clock of the tick line keeps microseconds.  The replay runs on
-        # this timestamp, so rounding it to milliseconds would move the
-        # replayed "now" away from the live "now" by up to half a
-        # millisecond - the alert would be stamped a fraction of a
-        # millisecond off and the log throttle could fire on a different
-        # pass than it did live.
+        # ``eval_ts`` is the clock of the replay, so it is stored exactly as
+        # the live loop had it - not rounded.  Rounding it to milliseconds
+        # would move the replayed "now" away from the live "now" by up to
+        # half a millisecond, and rounding it to microseconds still leaves
+        # half a microsecond: the alert would be stamped a fraction of a
+        # microsecond off and the log throttle could fire on a different
+        # pass than it did live.  A float keeps about 240 ns of resolution
+        # at this magnitude, so the stamp survives the round trip.
         event: Dict[str, Any] = {
             "ts": self._stamp(),
             "type": "tick",
-            "eval_ts": round(float(ts), 6),
+            "eval_ts": float(ts),
         }
         if prices:
             if "px" in prices or "w" in prices:
@@ -591,7 +593,7 @@ def synthesize_session(
                     {
                         "ts": round(ts, 6),
                         "type": "tick",
-                        "eval_ts": round(ts, 6),
+                        "eval_ts": ts,
                         "w": list(WINDOWS),
                         "px": px,
                         "lo": lo,

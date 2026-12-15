@@ -125,6 +125,27 @@ def test_the_tick_marker_keeps_the_microsecond_of_the_live_pass(tmp_path):
     assert event["eval_ts"] == 1797303349.999021
 
 
+def test_the_tick_marker_keeps_the_exact_clock_of_the_live_pass(tmp_path):
+    """
+    Rounding the clock to microseconds still loses a rounding step.
+
+    A float has about 240 ns of resolution at this magnitude, so the
+    timestamp of the pass survives the recording unchanged - and the
+    replayed alert is stamped at the very moment the live one was.
+    """
+    path = tmp_path / "rec.jsonl"
+    recorder = Recorder(path)
+    now = 1797305048.4802332
+    recorder.tick(now)
+    recorder.close()
+
+    event = _lines(path)[0]
+    assert event["eval_ts"] == now
+    # Rounded to microseconds this clock would be off by one rounding step,
+    # which is exactly the difference the journal comparison would show.
+    assert event["eval_ts"] != round(now, 6)
+
+
 def test_the_tick_marker_of_a_pass_sorts_after_the_quotes_of_that_pass(tmp_path, contract):
     """
     The replay sorts the file by ``ts``.
