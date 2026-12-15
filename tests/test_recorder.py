@@ -125,6 +125,24 @@ def test_the_tick_marker_keeps_the_microsecond_of_the_live_pass(tmp_path):
     assert event["eval_ts"] == 1797303349.999021
 
 
+def test_the_tick_marker_of_a_pass_sorts_after_the_quotes_of_that_pass(tmp_path, contract):
+    """
+    The replay sorts the file by ``ts``.
+
+    The quotes of a pass are written before its tick marker, so the marker
+    has to sort after them - otherwise the replay would evaluate the pass
+    before it applied the quotes of that pass.
+    """
+    path = tmp_path / "rec.jsonl"
+    recorder = Recorder(path)
+    recorder.market("gold", contract)
+    recorder.tick(1234.5)
+    recorder.close()
+
+    events = load_events(path)
+    assert [e["type"] for e in events] == ["market", "tick"]
+
+
 def test_the_tick_marker_carries_the_prices_of_the_pass(tmp_path):
     path = tmp_path / "rec.jsonl"
     recorder = Recorder(path)

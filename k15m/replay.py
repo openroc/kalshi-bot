@@ -133,6 +133,19 @@ class Recorder:
         self._last_write_ts = ts
         return ts
 
+    def _stamp(self) -> float:
+        """
+        The wall-clock time of the next line, with microseconds.
+
+        Every line of the file uses this precision.  That matters for the
+        order of the lines: the replay sorts the file by ``ts``, and a tick
+        marker of a pass is written *after* the quotes of that pass.  If the
+        marker were rounded more coarsely than the quotes, its ``ts`` could
+        sort in front of them and the replay would evaluate before it
+        applied the quotes of that pass.
+        """
+        return round(self._now(), 6)
+
     def write(self, event: Dict[str, Any]) -> None:
         self._fh.write(json.dumps(event, separators=(",", ":")) + "\n")
         self._count += 1
@@ -147,13 +160,13 @@ class Recorder:
         self._last_pyth_ts[asset] = ts
         self.write(
             {
-                "ts": round(self._now(), 3),
+                "ts": self._stamp(),
                 "type": "pyth",
                 "asset": asset,
                 "price": float(price),
                 # The publish time is what the live bot puts into the price
                 # series - it must survive the recording unchanged.
-                "price_ts": round(ts, 3),
+                "price_ts": round(ts, 6),
             }
         )
 
@@ -172,7 +185,7 @@ class Recorder:
         self._last_market[asset] = snapshot
         self.write(
             {
-                "ts": round(self._now(), 3),
+                "ts": self._stamp(),
                 "type": "market",
                 "asset": asset,
                 "ticker": contract.ticker,
@@ -214,7 +227,7 @@ class Recorder:
         # millisecond off and the log throttle could fire on a different
         # pass than it did live.
         event: Dict[str, Any] = {
-            "ts": round(self._now(), 6),
+            "ts": self._stamp(),
             "type": "tick",
             "eval_ts": round(float(ts), 6),
         }
@@ -494,7 +507,7 @@ def synthesize_session(
                             yes_ask = 30
                         emit(
                             {
-                                "ts": round(ts, 3),
+                                "ts": round(ts, 6),
                                 "type": "market",
                                 "asset": asset,
                                 "ticker": ticker,
@@ -529,11 +542,11 @@ def synthesize_session(
                         price += rngs[asset].uniform(-0.0004, 0.0004) * target
                         emit(
                             {
-                                "ts": round(ts, 3),
+                                "ts": round(ts, 6),
                                 "type": "pyth",
                                 "asset": asset,
                                 "price": round(price, 4),
-                                "price_ts": round(ts, 3),
+                                "price_ts": round(ts, 6),
                             }
                         )
                         # Remember it for the tick payload below: the live
@@ -556,7 +569,7 @@ def synthesize_session(
                         continue
                     price_ts, price = cur_price[asset]
                     points = history.get(asset, [])
-                    row: List[Any] = [round(price, 6), round(price_ts, 3), round(price, 6)]
+                    row: List[Any] = [round(price, 6), round(price_ts, 6), round(price, 6)]
                     for window in WINDOWS:
                         past = None
                         for point_ts, point_price in points:
@@ -573,12 +586,12 @@ def synthesize_session(
                         if low is None or point_price < low[0]:
                             low = (point_price, point_ts)
                     if low is not None:
-                        lo[asset] = {str(max(WINDOWS)): [round(low[0], 6), round(low[1], 3)]}
+                        lo[asset] = {str(max(WINDOWS)): [round(low[0], 6), round(low[1], 6)]}
                 emit(
                     {
-                        "ts": round(ts, 3),
+                        "ts": round(ts, 6),
                         "type": "tick",
-                        "eval_ts": round(ts, 3),
+                        "eval_ts": round(ts, 6),
                         "w": list(WINDOWS),
                         "px": px,
                         "lo": lo,

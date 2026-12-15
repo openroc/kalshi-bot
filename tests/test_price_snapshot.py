@@ -16,12 +16,13 @@ a marker without them is counted as a fidelity problem.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 
 from conftest import series_from
 
 from k15m.engine import Engine
 from k15m.logbook import Logbook
-from k15m.replay import ReplayDriver
+from k15m.replay import ReplayDriver, Recorder, load_events
 from k15m.settings_store import SettingsStore
 
 
@@ -219,6 +220,59 @@ def test_the_replay_fires_the_same_alert_as_the_live_run(tmp_path, config, contr
     assert replay_fired[0].entry_ask == live_fired[0].entry_ask
     assert replay_fired[0].price_at_alert == live_fired[0].price_at_alert
     assert replay_fired[0].target_price == live_fired[0].target_price
+
+
+def test_the_replayed_alert_keeps_the_microsecond_of_the_live_pass(
+    tmp_path, config, contract
+):
+    """
+    The clock of the marker is the clock of the replay.
+
+    The live run stamped the alert at the microsecond it evaluated; the
+    replay has to stamp it at the same microsecond, not at a rounded one.
+    """
+    now = 1797303349.999021
+    # The contract of the fixture is anchored to a small timestamp - move it
+    # to the same clock as the pass, with the same time left as the other
+    # tests (400 s).
+    contract = replace(contract, open_time=now - 500, close_time=now + 400)
+    live_series = series_from(
+        [
+            (now - 120, 2645.0),
+            (now - 60, 2644.0),
+            (now, 2648.0),
+        ]
+    )
+    live_engine = _engine(tmp_path, config, live_series, contract)
+    live_fired = asyncio.run(live_engine.tick(now))
+    assert len(live_fired) == 1
+    snapshot = live_engine.price_snapshot()
+
+    # Write the pass the way the live loop writes it and read it back.
+    record = tmp_path / "session.jsonl"
+    recorder = Recorder(record)
+    recorder.market("gold", contract)
+    recorder.tick(now, snapshot)
+    recorder.close()
+    events = load_events(record)
+    assert events[-1]["eval_ts"] == now
+
+    sampled = series_from(
+        [
+            (now - 120, 2645.0),
+            (now - 60, 2647.9),
+            (now - 1, 2648.0),
+        ]
+    )
+    replay_engine = _engine(tmp_path, config, sampled, contract)
+    driver = ReplayDriver(replay_engine, events)
+    replay_fired = asyncio.run(driver.run())
+
+    assert len(replay_fired) == 1
+    # The minutes left are computed from the clock of the pass - with a
+    # rounded clock they would differ in the seventh decimal.
+    assert replay_fired[0].minutes_left == live_fired[0].minutes_left
+    assert replay_fired[0].price_at_alert == live_fired[0].price_at_alert
 
 
 def test_an_old_recording_without_prices_would_not_fire_that_alert(
