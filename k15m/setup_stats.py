@@ -44,7 +44,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .report import SOURCE_KEY, filter_rows, outcome_of, parse_ts, read_journals
+from .report import (
+    SOURCE_KEY,
+    filter_rows,
+    outcome_of,
+    parse_ts,
+    read_journals,
+    settlement_source,
+)
 
 #: A setup needs this many closed alerts before its numbers mean something.
 MIN_ALERTS = 30
@@ -346,6 +353,23 @@ def setup_stats(
         [row for row in rows if outcome_of(row) != "win"]
     )
 
+    # Where the verdicts come from: an official settlement or the price the
+    # bot read itself at the close.  A run whose win/loss rows were all
+    # booked by the bot is a run whose verdict rests on the bot's own reading.
+    by_settlement_source: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        source = settlement_source(row)
+        outcome = outcome_of(row)
+        bucket = by_settlement_source.setdefault(
+            source, {"rows": 0, "wins": 0, "losses": 0, "pnl_cents": 0.0}
+        )
+        if outcome in ("win", "loss"):
+            bucket["rows"] += 1
+            bucket["wins" if outcome == "win" else "losses"] += 1
+            pnl = _to_float(row.get("pnl_cents"))
+            if pnl is not None:
+                bucket["pnl_cents"] += pnl
+
     return {
         "alerts": len(rows),
         "days": sorted({day for stats in by_setup.values() for day in stats["days"]}),
@@ -356,6 +380,7 @@ def setup_stats(
         "by_direction": by_direction,
         "by_entry_bucket": by_entry_bucket,
         "without_expiry_wins": without_expiry_wins,
+        "by_settlement_source": by_settlement_source,
         "min_alerts": min_alerts,
         "min_days": min_days,
     }
@@ -504,6 +529,20 @@ def format_stats(stats: Dict[str, Any], title: str = "per setup") -> List[str]:
         f"{_num(without['payoff_ratio']):>8} {_num(without['profit_factor']):>7} "
         f"{without['capital_cents']:>8.0f}c {_pct(without['roi_on_turnover']):>8} "
         f"{_c(without['pnl_cents']):>8}"
+    )
+
+    lines.append("")
+    lines.append("by settlement source (the win/loss rows)")
+    lines.append("-" * len(money))
+    for name in sorted(stats["by_settlement_source"]):
+        s = stats["by_settlement_source"][name]
+        lines.append(
+            f"{name:16} {s['rows']:4} {'wins':>6} {s['wins']:>6} "
+            f"{'losses':>7} {s['losses']:>6} {'':>8} {'':>8} {_c(s['pnl_cents']):>8}"
+        )
+    lines.append(
+        "  (official = Kalshi's own result, bot = the price the bot read at"
+        " the close, tp_exit = a take profit, not a settlement)"
     )
 
     lines.append("")

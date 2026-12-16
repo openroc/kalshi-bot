@@ -265,6 +265,27 @@ def test_the_groups_cover_the_direction_and_the_entry_price():
     assert stats["by_entry_bucket"]["30c+"]["alerts"] == 1
 
 
+def test_the_settlement_source_is_part_of_the_measurement():
+    """
+    Where a verdict comes from decides how much it is worth.
+
+    A win that the bot booked from its own reading at the close is not the
+    same thing as one that Kalshi settled.
+    """
+    rows = [
+        _row("T1", "dip", "YES", 10, "loss", -10, 1000.0),
+        _row("T2", "dip", "YES", 10, "tp", 10, 1001.0),
+    ]
+    stats = setup_stats(rows)
+    sources = stats["by_settlement_source"]
+    assert sources["bot"]["rows"] == 1
+    assert sources["bot"]["losses"] == 1
+    assert sources["bot"]["pnl_cents"] == -10
+    assert sources["tp_exit"]["rows"] == 0
+    text = "\n".join(format_stats(stats))
+    assert "by settlement source" in text
+
+
 def test_an_empty_journal_does_not_break_the_numbers():
     """No rows: no divisions by zero, no crash."""
     stats = setup_stats([])
