@@ -760,24 +760,28 @@ What that buys, measured on the real bot (2026-12-15):
   last deployment, so the flush change below moved no field.
 - the **whole live run on mac13** (2026-12-15 11:46 → 2026-12-16 09:09, real
   Kalshi quotes, production thresholds, nine assets) fired **86 alerts**. Every
-  one of them was reproduced by replaying segments of that recording: all the
-  decision columns came out identical - ticker, direction, entry ask, take
-  profit, price at alert, minutes left, odds and the whole reason text - and so
-  did the alert timestamp, down to the microsecond. The `outcome` and the
-  `pnl_cents` matched as well.
+  one of them was reproduced by replaying segments of that recording: the
+  columns the alert itself writes - ticker, direction, entry ask, take profit,
+  price at alert, minutes left, odds at alert and at take profit and the whole
+  reason text - came out identical, and so did the alert timestamp, down to
+  the microsecond.
 - the **live bot on Windows**, restarted on 2026-12-16 with the same code,
   fired a `dip` alert on silver at `09:25:19` on ticker
   `KXSILVER15M-26DEC152030-30` (entry ask 8c, price `42.35756000000001`,
   reason *"bounce 0.546% over 60s"*) - and the replay of that recording fired
-  **the same alert** with every decision column identical, and with the same
+  **the same alert** with every one of the 21 columns identical except the
+  `settlement_price` (`42.328` against `42.33211`), and with the same
   `outcome` (`tp`) and `pnl_cents` (+10).
 
-Two honest limits: the `settlement_price` of a live row is the price the bot
-itself read at the close, while the recording samples the feed once per
-second - so that one column can differ slightly (the `outcome` and the
-`pnl_cents` derived from it still matched in the runs above) - and a sample is
-a sample: 86 alerts from one run of one configuration is not a proof over every
-asset, setup and filter.
+Two honest limits. The columns that are filled in **after** the alert, by the
+settlement tool, are not part of that: over those 86 rows the odds at expiry
+is missing in 4 of the replay rows, the settlement price differs slightly in
+68 of them (the live row holds the price the bot read at the close, the
+recording samples the feed once per second) and is missing in 4, and the
+outcome and the model P/L match in 85 of the 86 - the one row that does not
+match is empty in the replay journal, not a different result. And a sample is
+a sample: 86 alerts from one run of one configuration is not a proof over
+every asset, setup and filter.
 
 One thing to know about the recording: the lines that carry a decision -
 the quote snapshots and the tick markers - are **flushed to the file right
