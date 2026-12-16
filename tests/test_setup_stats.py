@@ -172,3 +172,106 @@ def test_a_small_sample_is_marked_as_too_small():
     assert stats["by_setup"]["fade"]["sufficient"] is False
     text = "\n".join(format_stats(stats))
     assert "too small - do not tune" in text
+
+
+def test_the_money_numbers_are_the_ones_of_the_rows():
+    """
+    The profit factor, the payoff and the ROI on the turnover.
+
+    Two wins of +20c against two losses of -10c: the profit factor is 2,
+    the payoff is 2, the capital is 60c (four contracts at 10c, 10c, 20c
+    and 20c) and the P/L is +20c on it.
+    """
+    rows = [
+        _row("T1", "momentum", "YES", 10, "win", 20, 1000.0),
+        _row("T2", "momentum", "YES", 10, "win", 20, 1001.0),
+        _row("T3", "momentum", "YES", 20, "loss", -10, 1002.0),
+        _row("T4", "momentum", "YES", 20, "loss", -10, 1003.0),
+    ]
+    stats = group_stats(rows)
+    assert stats["gross_profit_cents"] == 40
+    assert stats["gross_loss_cents"] == 20
+    assert abs(stats["profit_factor"] - 2.0) < 1e-9
+    assert abs(stats["payoff_ratio"] - 2.0) < 1e-9
+    assert stats["capital_cents"] == 60
+    assert abs(stats["roi_on_turnover"] - (20 / 60)) < 1e-9
+
+
+def test_the_win_rate_carries_an_interval():
+    """
+    A hit rate without an interval is not a measurement.
+
+    60 of 86 hits is 69.8%, but the interval has to be wide: the sample
+    cannot tell 59% from 79%.
+    """
+    rows = []
+    for i in range(86):
+        won = i < 60
+        rows.append(
+            _row(f"T{i}", "momentum", "YES", 20, "win" if won else "loss",
+                 20 if won else -20, 1000.0 + i)
+        )
+    stats = group_stats(rows)
+    assert abs(stats["win_rate"] - (60 / 86)) < 1e-9
+    assert stats["win_rate_ci_low"] < 0.60
+    assert stats["win_rate_ci_high"] > 0.78
+
+
+def test_the_drawdown_and_the_losing_streak():
+    """The worst dip of the cumulative P/L and the longest losing streak."""
+    rows = [
+        _row("T1", "dip", "YES", 10, "win", 30, 1000.0),
+        _row("T2", "dip", "YES", 10, "loss", -10, 1001.0),
+        _row("T3", "dip", "YES", 10, "loss", -10, 1002.0),
+        _row("T4", "dip", "YES", 10, "win", 30, 1003.0),
+    ]
+    stats = group_stats(rows)
+    # 30, 20, 10, 40 - the deepest dip below the peak is 20c.
+    assert abs(stats["max_drawdown_cents"] - 20) < 1e-9
+    assert stats["longest_loss_streak"] == 2
+
+
+def test_the_run_without_the_alerts_that_expired_in_the_money():
+    """
+    A run can be carried by a few big wins.
+
+    The rows that expired in the money pay the whole stake, so the sample
+    without them says how much of the result depends on them.
+    """
+    rows = [
+        _row("T1", "momentum", "YES", 20, "win", 80, 1000.0),
+        _row("T2", "momentum", "YES", 20, "tp", 12, 1001.0),
+        _row("T3", "momentum", "YES", 20, "loss", -20, 1002.0),
+    ]
+    stats = setup_stats(rows)
+    overall = stats["overall"]
+    assert overall["expiry_wins"] == 1
+    assert overall["expiry_win_pnl_cents"] == 80
+    without = stats["without_expiry_wins"]
+    assert without["alerts"] == 2
+    assert without["pnl_cents"] == -8
+
+
+def test_the_groups_cover_the_direction_and_the_entry_price():
+    """The side and the price paid are part of the measurement."""
+    rows = [
+        _row("T1", "dip", "YES", 5, "tp", 10, 1000.0),
+        _row("T2", "dip", "NO", 35, "loss", -35, 1001.0),
+    ]
+    stats = setup_stats(rows)
+    assert stats["by_direction"]["YES"]["alerts"] == 1
+    assert stats["by_direction"]["NO"]["alerts"] == 1
+    assert stats["by_entry_bucket"]["00-09c"]["alerts"] == 1
+    assert stats["by_entry_bucket"]["30c+"]["alerts"] == 1
+
+
+def test_an_empty_journal_does_not_break_the_numbers():
+    """No rows: no divisions by zero, no crash."""
+    stats = setup_stats([])
+    assert stats["alerts"] == 0
+    assert stats["overall"]["win_rate"] is None
+    assert stats["overall"]["profit_factor"] is None
+    assert stats["overall"]["roi_on_turnover"] is None
+    assert stats["overall"]["max_drawdown_cents"] == 0
+    text = "\n".join(format_stats(stats))
+    assert "no alerts" in text

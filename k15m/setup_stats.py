@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import statistics
 import sys
 from datetime import datetime, timezone
@@ -55,6 +56,66 @@ _CLOSED = ("tp", "win", "loss")
 
 
 # ------------------------------------------------------------------ helpers
+def wilson_interval(
+    successes: int, trials: int, z: float = 1.96
+) -> Tuple[Optional[float], Optional[float]]:
+    """
+    The 95% interval of a hit rate.
+
+    A win rate without an interval is a number that could have been almost
+    anything: with 86 alerts a 70% hit rate is compatible with everything
+    between roughly 59% and 79%.  The interval is what says how much the
+    number is worth - and it is the reason the sample gate exists.
+    """
+    if not trials:
+        return (None, None)
+    p = successes / trials
+    denominator = 1 + z * z / trials
+    centre = (p + z * z / (2 * trials)) / denominator
+    half = z * math.sqrt(p * (1 - p) / trials + z * z / (4 * trials * trials))
+    half /= denominator
+    return (max(0.0, centre - half), min(1.0, centre + half))
+
+
+def drawdown_and_streak(
+    series: Sequence[Tuple[float, float]]
+) -> Tuple[float, int]:
+    """
+    The largest drop of the cumulative P/L and the longest losing streak.
+
+    ``series`` holds ``(timestamp, pnl)`` pairs of the closed alerts.
+    """
+    cumulative = 0.0
+    peak = 0.0
+    max_drawdown = 0.0
+    streak = 0
+    longest_streak = 0
+    for _ts, pnl in sorted(series, key=lambda item: item[0]):
+        cumulative += pnl
+        peak = max(peak, cumulative)
+        max_drawdown = max(max_drawdown, peak - cumulative)
+        if pnl < 0:
+            streak += 1
+            longest_streak = max(longest_streak, streak)
+        else:
+            streak = 0
+    return (max_drawdown, longest_streak)
+
+
+def _entry_bucket(row: Dict[str, str]) -> str:
+    """The entry price in a coarse bucket - the price is what is risked."""
+    entry = _to_float(row.get("entry_ask_cents"))
+    if entry is None:
+        return "?"
+    if entry < 10:
+        return "00-09c"
+    if entry < 20:
+        return "10-19c"
+    if entry < 30:
+        return "20-29c"
+    return "30c+"
+
+
 def row_key(row: Dict[str, str]) -> Tuple[str, str, str]:
     """
     The identity of an alert: the contract, the setup and the side.
@@ -159,6 +220,12 @@ def group_stats(rows: List[Dict[str, str]]) -> Dict[str, Any]:
     pnl_total = 0.0
     closed = 0
     counts = {"tp": 0, "win": 0, "loss": 0, "unknown": 0, "open": 0}
+    capital = 0.0
+    gross_profit = 0.0
+    gross_loss = 0.0
+    expiry_wins = 0
+    expiry_win_pnl = 0.0
+    series: List[Tuple[float, float]] = []
 
     for row in rows:
         outcome = outcome_of(row)
@@ -167,10 +234,22 @@ def group_stats(rows: List[Dict[str, str]]) -> Dict[str, Any]:
         if outcome in _CLOSED and pnl is not None:
             closed += 1
             pnl_total += pnl
-            (wins if pnl > 0 else losses).append(abs(pnl))
+            if pnl > 0:
+                wins.append(abs(pnl))
+                gross_profit += abs(pnl)
+                if outcome == "win":
+                    # An alert that expired in the money: it pays the whole
+                    # stake, not the take profit, so it is the big one.
+                    expiry_wins += 1
+                    expiry_win_pnl += abs(pnl)
+            else:
+                losses.append(abs(pnl))
+                gross_loss += abs(pnl)
+            series.append((_ts_of(row), pnl))
         entry = _to_float(row.get("entry_ask_cents"))
         if entry is not None:
             entries.append(entry)
+            capital += entry
         day = _day_of(row)
         if day:
             days.add(day)
@@ -182,6 +261,14 @@ def group_stats(rows: List[Dict[str, str]]) -> Dict[str, Any]:
     breakeven = None
     if avg_win and avg_loss and (avg_win + avg_loss) > 0:
         breakeven = avg_loss / (avg_win + avg_loss)
+    # The payoff: how much a win is worth against how much a loss costs.
+    payoff_ratio = (avg_win / avg_loss) if (avg_win and avg_loss) else None
+    # The profit factor: how many cents are made per cent that is lost.
+    profit_factor = (gross_profit / gross_loss) if gross_loss > 0 else None
+    # The money: one contract per alert, paid at the entry price.
+    roi_on_turnover = (pnl_total / capital) if capital else None
+    ci_low, ci_high = wilson_interval(counts["tp"] + counts["win"], closed)
+    max_drawdown, longest_streak = drawdown_and_streak(series)
 
     return {
         "alerts": len(rows),
@@ -191,9 +278,21 @@ def group_stats(rows: List[Dict[str, str]]) -> Dict[str, Any]:
         "wins": counts["tp"] + counts["win"],
         "losses": counts["loss"],
         "win_rate": ((counts["tp"] + counts["win"]) / closed) if closed else None,
+        "win_rate_ci_low": ci_low,
+        "win_rate_ci_high": ci_high,
         "avg_win_cents": avg_win,
         "avg_loss_cents": avg_loss,
+        "payoff_ratio": payoff_ratio,
         "breakeven_win_rate": breakeven,
+        "gross_profit_cents": gross_profit,
+        "gross_loss_cents": gross_loss,
+        "profit_factor": profit_factor,
+        "capital_cents": capital,
+        "roi_on_turnover": roi_on_turnover,
+        "expiry_wins": expiry_wins,
+        "expiry_win_pnl_cents": expiry_win_pnl,
+        "max_drawdown_cents": max_drawdown,
+        "longest_loss_streak": longest_streak,
         "pnl_cents": pnl_total,
         "ev_cents": (pnl_total / closed) if closed else None,
         "entry_min": min(entries) if entries else None,
@@ -229,6 +328,8 @@ def setup_stats(
         lambda row: f"{row.get('setup', '?')}/{row.get('direction', '?')}",
     )
     by_asset = _group(rows, lambda row: str(row.get("asset", "") or "?"))
+    by_direction = _group(rows, lambda row: str(row.get("direction", "") or "?"))
+    by_entry_bucket = _group(rows, _entry_bucket)
 
     for name, stats in by_setup.items():
         stats["sufficient"] = (
@@ -237,12 +338,24 @@ def setup_stats(
         stats["min_alerts"] = min_alerts
         stats["min_days"] = min_days
 
+    # The same sample without the alerts that expired in the money: they pay
+    # the whole stake, so a few of them can carry a whole run.  Without them
+    # the take profit exits are left, and that is the number that says how
+    # much of the result depends on a handful of big wins.
+    without_expiry_wins = group_stats(
+        [row for row in rows if outcome_of(row) != "win"]
+    )
+
     return {
         "alerts": len(rows),
         "days": sorted({day for stats in by_setup.values() for day in stats["days"]}),
+        "overall": group_stats(rows),
         "by_setup": by_setup,
         "by_setup_direction": by_setup_direction,
         "by_asset": by_asset,
+        "by_direction": by_direction,
+        "by_entry_bucket": by_entry_bucket,
+        "without_expiry_wins": without_expiry_wins,
         "min_alerts": min_alerts,
         "min_days": min_days,
     }
@@ -261,6 +374,11 @@ def _plain(value: Optional[float]) -> str:
     return "-" if value is None else f"{value:.0f}c"
 
 
+def _num(value: Optional[float]) -> str:
+    """A ratio - the payoff or the profit factor."""
+    return "-" if value is None else f"{value:.2f}"
+
+
 def format_stats(stats: Dict[str, Any], title: str = "per setup") -> List[str]:
     """The measurement as a text block."""
     lines: List[str] = []
@@ -271,6 +389,37 @@ def format_stats(stats: Dict[str, Any], title: str = "per setup") -> List[str]:
         return lines
     lines.append(
         f"{stats['alerts']} alert(s) over {len(stats['days'])} trading day(s)"
+    )
+    lines.append("")
+
+    overall = stats["overall"]
+    ci = "-"
+    if overall["win_rate_ci_low"] is not None:
+        ci = f"{_pct(overall['win_rate_ci_low'])}-{_pct(overall['win_rate_ci_high'])}"
+    avg_loss_text = (
+        "-" if overall["avg_loss_cents"] is None
+        else f"-{overall['avg_loss_cents']:.1f}c"
+    )
+    lines.append(
+        f"win rate {_pct(overall['win_rate'])} (95% CI {ci})   "
+        f"avg win {_c(overall['avg_win_cents'])} / avg loss {avg_loss_text}"
+    )
+    lines.append(
+        f"payoff {_num(overall['payoff_ratio'])}   "
+        f"profit factor {_num(overall['profit_factor'])}   "
+        f"breakeven win rate {_pct(overall['breakeven_win_rate'])}"
+    )
+    lines.append(
+        f"capital {overall['capital_cents']:.0f}c (one contract per alert)   "
+        f"P/L {_c(overall['pnl_cents'])}   "
+        f"ROI on turnover {_pct(overall['roi_on_turnover'])}   "
+        f"EV {_c(overall['ev_cents'])}"
+    )
+    lines.append(
+        f"max drawdown {overall['max_drawdown_cents']:.0f}c   "
+        f"longest losing streak {overall['longest_loss_streak']}   "
+        f"alerts that expired in the money: {overall['expiry_wins']} "
+        f"({_c(overall['expiry_win_pnl_cents'])})"
     )
     lines.append("")
 
@@ -315,6 +464,47 @@ def format_stats(stats: Dict[str, Any], title: str = "per setup") -> List[str]:
             f"{_pct(s['breakeven_win_rate']):>9} {_c(s['pnl_cents']):>8} "
             f"{_c(s['ev_cents']):>7} {'':>12} {s['day_count']:4}"
         )
+
+    money = (
+        f"{'GROUP':16} {'n':>4} {'win%':>6} {'payoff':>8} {'PF':>7} "
+        f"{'capital':>9} {'ROI':>8} {'P/L':>8}"
+    )
+    lines.append("")
+    lines.append("per direction")
+    lines.append("-" * len(money))
+    for name in sorted(stats["by_direction"]):
+        s = stats["by_direction"][name]
+        lines.append(
+            f"{name:16} {s['alerts']:4} {_pct(s['win_rate']):>6} "
+            f"{_num(s['payoff_ratio']):>8} {_num(s['profit_factor']):>7} "
+            f"{s['capital_cents']:>8.0f}c {_pct(s['roi_on_turnover']):>8} "
+            f"{_c(s['pnl_cents']):>8}"
+        )
+
+    lines.append("")
+    lines.append("per entry price")
+    lines.append("-" * len(money))
+    for name in ("00-09c", "10-19c", "20-29c", "30c+", "?"):
+        s = stats["by_entry_bucket"].get(name)
+        if not s:
+            continue
+        lines.append(
+            f"{name:16} {s['alerts']:4} {_pct(s['win_rate']):>6} "
+            f"{_num(s['payoff_ratio']):>8} {_num(s['profit_factor']):>7} "
+            f"{s['capital_cents']:>8.0f}c {_pct(s['roi_on_turnover']):>8} "
+            f"{_c(s['pnl_cents']):>8}"
+        )
+
+    without = stats["without_expiry_wins"]
+    lines.append("")
+    lines.append("without the alerts that expired in the money")
+    lines.append("-" * len(money))
+    lines.append(
+        f"{'take profit':16} {without['alerts']:4} {_pct(without['win_rate']):>6} "
+        f"{_num(without['payoff_ratio']):>8} {_num(without['profit_factor']):>7} "
+        f"{without['capital_cents']:>8.0f}c {_pct(without['roi_on_turnover']):>8} "
+        f"{_c(without['pnl_cents']):>8}"
+    )
 
     lines.append("")
     lines.append(

@@ -1290,6 +1290,30 @@ entry-price range and the number of trading days - and a verdict:
 A threshold may only be moved when a setup has at least 30 closed alerts over at least 3 trading days.  Below that the numbers above are noise.
 ```
 
+Above those blocks the tool prints what the run as a whole was worth: the
+hit rate **with its 95% interval**, the payoff (average win against average
+loss), the profit factor, the money that was put in (one contract per alert,
+at the entry price), the **ROI on that turnover**, the expected value per
+alert, the largest drop of the cumulative P/L, the longest losing streak and
+how much of the result comes from the alerts that expired in the money -
+those pay the whole stake, so a few of them can carry a whole run. Two more
+tables break the sample down by **side** and by **entry price**, and the last
+line repeats the whole thing **without** the alerts that expired in the
+money, which is the number that says how much of the result depends on a
+handful of big wins.
+
+```text
+win rate 69.8% (95% CI 59.4%-78.5%)   avg win +14.8c / avg loss -16.3c
+payoff 0.91   profit factor 2.10   breakeven win rate 52.4%
+capital 1608c (one contract per alert)   P/L +465.0c   ROI on turnover 28.9%   EV +5.4c
+max drawdown 133c   longest losing streak 5   alerts that expired in the money: 3 (+241.0c)
+```
+
+(The numbers above are the 86 alerts of the mac13 run of 2026-12-15/16.  The
+P/L is the paper P/L of the bot: one contract per alert, without fees or
+slippage, and every win and loss is settled from the price the bot itself
+read, not from an official settlement.)
+
 **Two machines, one journal.** A Windows bot and a mac13 bot watch the same
 markets and report the same signals, so their rows must not be added up.
 The tool therefore deduplicates by `(ticker, setup, direction)`: one
