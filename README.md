@@ -1447,6 +1447,7 @@ milestone (this repository is yours; the licence is yours to choose).
 | Wrong price scale (1000× off) | The Pyth exponent was not resolved – check `pyth.symbol` in `config.yaml` against <https://pyth.dourolabs.app/v1/symbols>. |
 | No Telegram messages | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` in `.env`; the bot logs "no PYTH_API_KEY configured" style warnings at startup. |
 | Alerts arrive but nothing happens | The bot only alerts – it never places trades. You place the trades yourself. |
+| The process keeps a lot of memory after days of running | Every asset keeps at most 500,000 price ticks in memory (`PriceSeries(maxlen=...)`); older ticks are dropped. A tick that arrives out of order rebuilds that buffer, and the rebuild used to lose the limit - it is re-applied now (`k15m/indicators.py`), with a regression test that fails without the fix. |
 
 ---
 

@@ -52,6 +52,60 @@ def test_the_pinned_tick_wins_over_a_newer_recorded_tick():
     assert series.last_ts() == 190.0
 
 
+# ---------------------------------------------- the memory bound of the series
+def test_the_out_of_order_tick_keeps_the_memory_bound():
+    """A tick that arrives late must not throw the bound away.
+
+    The out-of-order path rebuilds the deque.  If the rebuilt deque has no
+    maxlen, the series grows without limit for the rest of the process'
+    life - the bound is the only thing between a long run and an
+    out-of-memory kill.
+    """
+    series = PriceSeries(maxlen=10)
+    for i in range(10):
+        series.add(100.0 + i, 1.0 + i)
+    series.add(100.5, 2.5)  # arrives out of order
+
+    assert series._ticks.maxlen == 10
+
+    for i in range(50):
+        series.add(200.0 + i, 3.0 + i)
+
+    assert series._ticks.maxlen == 10
+    assert len(series._ticks) == 10
+    assert list(series._ticks) == sorted(series._ticks, key=lambda t: t.ts)
+    # the newest ticks are the ones that are kept
+    assert series._ticks[-1].ts == 249.0
+    assert series._ticks[0].ts == 240.0
+
+
+def test_the_out_of_order_tick_evicts_the_oldest_tick():
+    """The tick that falls out is the oldest one, not a random one."""
+    series = PriceSeries(maxlen=3)
+    series.add(10.0, 100.0)
+    series.add(20.0, 101.0)
+    series.add(30.0, 102.0)
+    series.add(5.0, 99.0)  # late arrival, older than everything we have
+
+    assert [tick.ts for tick in series.ticks] == [10.0, 20.0, 30.0]
+    assert len(series) == 3
+
+
+def test_repeated_out_of_order_ticks_keep_the_memory_bound():
+    """A feed that keeps delivering late ticks still stays bounded."""
+    series = PriceSeries(maxlen=10)
+    for i in range(10):
+        series.add(100.0 + i, 1.0 + i)
+    for i in range(50):
+        series.add(100.0 - i * 0.5, 1.0)  # every one of them arrives late
+        for j in range(20):
+            series.add(300.0 + i * 20 + j, 2.0)
+
+    assert series._ticks.maxlen == 10
+    assert len(series._ticks) == 10
+    assert list(series._ticks) == sorted(series._ticks, key=lambda t: t.ts)
+
+
 def test_the_pinned_tick_keeps_the_feed_age():
     series = series_from([(100, 100.0), (150, 200.0)])
     series.set_override(150.0, 200.0)

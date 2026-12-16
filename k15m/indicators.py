@@ -71,8 +71,13 @@ class PriceSeries:
             return
         # Ticks can arrive slightly out of order over the wire; keep it sorted.
         if self._ticks and ts < self._ticks[-1].ts:
-            self._ticks.append(Tick(ts, price))
-            self._ticks = deque(sorted(self._ticks, key=lambda t: t.ts))
+            # Rebuild the deque in timestamp order.  The bound has to be
+            # re-applied here: a plain deque() would drop the memory limit
+            # for the rest of the process' life.  The merged list is sorted
+            # first, so the tick that falls out is the oldest one - not
+            # whichever tick happened to be at the front before the sort.
+            merged = sorted(list(self._ticks) + [Tick(ts, price)], key=lambda t: t.ts)
+            self._ticks = deque(merged, maxlen=self._maxlen)
         else:
             self._ticks.append(Tick(ts, price))
 
