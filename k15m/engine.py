@@ -186,6 +186,7 @@ class Engine:
         archived_rows: Optional[Sequence[Dict[str, str]]] = None,
         node_id: str = "",
         alert_enabled: bool = True,
+        official_client: Optional[Any] = None,
     ) -> None:
         self.config = config
         self.settings = settings
@@ -290,6 +291,13 @@ class Engine:
         # never changes an alert and it never writes to the journal.
         self._depth = depth_recorder
         self._depth_tasks: set = set()
+        # The official reference sources (CF Benchmarks / Pyth, served by
+        # Kalshi itself).  They are off until the configuration asks for
+        # them, and they only *read*: a reference never decides an
+        # outcome, it is written into the notes of the journal row so
+        # that Kalshi's own settlement and the official source can be
+        # compared afterwards (P0-2).
+        self.official = official_client
 
     # =================================================================
     # helpers
@@ -603,6 +611,34 @@ class Engine:
             return float(value)
         except (TypeError, ValueError):
             return 120.0
+
+    async def _official_source_note(self, asset: str) -> str:
+        """
+        What the official reference source says about this asset.
+
+        The reading is a *measurement*, never a decision: it does not
+        change the outcome, it is written into the notes of the journal
+        row so that Kalshi's own settlement and the official source can be
+        compared afterwards (P0-2).
+
+        Without the client, or with the client switched off, this is ""
+        and no request is made.
+        """
+        client = self.official
+        if client is None or not getattr(client, "enabled", False):
+            return ""
+        try:
+            reading = await client.reading_for(asset)
+        except Exception as exc:  # noqa: BLE001 - a reading must never kill the loop
+            log.warning("could not read the official reference of %s: %s", asset, exc)
+            return ""
+        if reading is None:
+            return ""
+        try:
+            return reading.note_text()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not format the official reference of %s: %s", asset, exc)
+            return ""
 
     def _check_window_alignment(self) -> None:
         """
@@ -1877,6 +1913,10 @@ class Engine:
                 if official_pending:
                     # Not finalized yet: keep the alert open and try again.
                     continue
+                # What the official source says about this asset - a
+                # measurement that travels into the notes, never a
+                # decision.  Empty when the client is off (the default).
+                source_note = await self._official_source_note(alert.asset)
                 series = self.series.get(alert.asset)
                 settlement_price = None
                 if series:
@@ -1922,6 +1962,8 @@ class Engine:
                             note = OFFICIAL_RESULT_NOTE
                             if official_note:
                                 note = f"{note} - {official_note}"
+                            if source_note:
+                                note = f"{note} - {source_note}"
                             notes = str(alert.notes or "").strip()
                             updates["notes"] = f"{notes}; {note}" if notes else note
                             if not alert.claimed and settlement_price is not None:
@@ -1932,18 +1974,25 @@ class Engine:
                                 updates["settlement_price"] = settlement_price
                         else:
                             updates["settlement_price"] = settlement_price
+                            notes = str(alert.notes or "").strip()
                             if alert.claimed:
                                 note = (
                                     "settled with the bot's own price - Kalshi had not "
                                     "finalized the market in time"
                                 )
-                                notes = str(alert.notes or "").strip()
-                                updates["notes"] = f"{notes}; {note}" if notes else note
+                                if source_note:
+                                    note = f"{note} - {source_note}"
+                                notes = f"{notes}; {note}" if notes else note
                             elif fallback_note:
-                                notes = str(alert.notes or "").strip()
-                                updates["notes"] = (
+                                if source_note:
+                                    fallback_note = f"{fallback_note} - {source_note}"
+                                notes = (
                                     f"{notes}; {fallback_note}" if notes else fallback_note
                                 )
+                            elif source_note:
+                                notes = f"{notes}; {source_note}" if notes else source_note
+                            if notes:
+                                updates["notes"] = notes
                         self.logbook.update_alert(
                             {
                                 "ticker": alert.ticker,

@@ -60,6 +60,11 @@ READ_ONLY_ALLOWED_PATHS = (
     re.compile(r"^/markets/[^/]+/orderbook$"),
 )
 
+#: The path of the CF Benchmarks REST passthrough (the official index
+#: values of the crypto series, served by Kalshi itself).  The signature
+#: covers this path *without* the query string.
+CF_VALUES_PATH = "/cfbenchmarks/values"
+
 
 class ReadOnlyViolation(RuntimeError):
     """Raised if something ever tries to hit a non read-only Kalshi endpoint."""
@@ -681,6 +686,22 @@ class KalshiClient:
         is not a book.  The caller treats that as a missing measurement.
         """
         return await self._get(f"/markets/{ticker}/orderbook", timeout=timeout)
+
+    async def get_cfbenchmarks_value(self, index_id: str) -> Dict[str, Any]:
+        """
+        One CF Benchmarks index value through the REST passthrough.
+
+        ``GET /trade-api/v2/cfbenchmarks/values?id=<index id>`` is signed
+        with the same Kalshi key as every other read - no second vendor
+        key - but it is only available to accounts with the CF
+        entitlement, and every request costs 50 read tokens instead of
+        10.  The signature covers the path without the query string, so
+        the query travels as a parameter.
+
+        An empty answer means "nothing to say": a 404 (no entitlement or
+        no such index), a 429 or a body that is not a document.
+        """
+        return await self._get(CF_VALUES_PATH, {"id": index_id})
 
     async def get_events(self, series_ticker: str, status: str = "open", limit: int = 50) -> List[Dict[str, Any]]:
         payload = await self._get("/events", {"series_ticker": series_ticker, "status": status, "limit": limit})

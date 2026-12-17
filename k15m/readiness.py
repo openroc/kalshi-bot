@@ -354,10 +354,14 @@ def evaluate(
             caveat=(
                 "the reconciliation is a sidecar: the journal itself is still "
                 "filled from the bot's reading.  The booking of Kalshi's own "
-                "result exists (settlement.use_official_result) but is off, "
-                "and it does not move the price source: the official "
-                "reference feed (CF Benchmarks RTI, Pyth metal index) is not "
-                "readable from this machine."
+                "result exists (settlement.use_official_result) but is off.  "
+                "The official sources themselves do exist and are served by "
+                "Kalshi (the CF Benchmarks REST passthrough and the "
+                "cfbenchmarks_value / pyth_value websocket channels) - a "
+                "client for them exists (k15m/official.py) but it is off by "
+                "default and has never been run against a live feed: it needs "
+                "the Kalshi API key of the account, an entitlement for the CF "
+                "passthrough and the paid Pyth feed ($1,000 a month)."
             ),
         ),
         P0Item(

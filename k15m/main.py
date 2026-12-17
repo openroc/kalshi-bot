@@ -31,6 +31,7 @@ from .kalshi import KalshiClient, KalshiStream, MarketBook, ContractManager
 from .logbook import Logbook
 from .macro import ComexProvider, DxyProvider, EconomicCalendar
 from .node import alert_enabled, resolve_node_id
+from .official import OfficialReferenceClient
 from .pyth import PythFeed
 from .replay import (
     Recorder,
@@ -515,6 +516,19 @@ async def run_live(args: argparse.Namespace) -> int:
         # process left open (read only: GET /markets/{ticker}).
         engine.kalshi_client = client
 
+        # The official reference sources (the CF Benchmarks values of the
+        # crypto series and the Pyth metal indices - both served by Kalshi
+        # itself).  They are off until the configuration asks for them:
+        # with the switch off no socket is opened and no request is made.
+        official = OfficialReferenceClient(
+            config.section("official"),
+            session=session,
+            kalshi_client=client,
+            assets=engine.assets,
+        )
+        engine.official = official
+        await official.start()
+
         # Reachability preflight: say up front when this host cannot reach
         # Kalshi, instead of leaving the user with silent alerts later.
         # It runs in the background so the startup stays instant.
@@ -662,6 +676,7 @@ async def run_live(args: argparse.Namespace) -> int:
             for manager in managers.values():
                 await manager.stop()
             await stream.stop()
+            await official.stop()
             for feed in feeds.values():
                 await feed.stop()
             if telegram:

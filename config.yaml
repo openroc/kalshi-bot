@@ -164,6 +164,65 @@ settlement:
   official_grace_s: 120
 
 # ---------------------------------------------------------------------
+# The official reference sources (P2-2).  Kalshi serves both of them
+# itself, so no second vendor key is needed - but three things still
+# stand in the way:
+#   1. a Kalshi API key (KALSHI_API_KEY_ID + KALSHI_PRIVATE_KEY): the
+#      websocket handshake and the REST passthrough are signed requests,
+#   2. an entitlement for the CF Benchmarks REST passthrough,
+#   3. a paid Pyth data feed ($1,000/month, the first seven days free).
+#
+# OFF by default.  With the switch off the bot opens no socket, sends no
+# request and settles on its own reading, exactly as before.  With it on,
+# a reading of the official source is written into the notes of the
+# journal row - it is a measurement, it never decides an outcome.
+#
+# The transport is chosen PER ASSET: the crypto series live in the CF
+# Benchmarks feed, the metal series in the Pyth feed.
+# ---------------------------------------------------------------------
+official:
+  enabled: false
+  # Per asset transport:
+  #   cf_ws    - the websocket channel "cfbenchmarks_value" (the value
+  #              and, in the final minute before a quarter-hour close,
+  #              the average over that minute - the settlement basis of
+  #              the crypto series),
+  #   cf_rest  - the REST passthrough GET /trade-api/v2/cfbenchmarks/
+  #              values?id=<index id> (signed with the same Kalshi key,
+  #              but every request costs 50 read tokens instead of 10),
+  #   pyth_ws  - the websocket channel "pyth_value" (the metal indices;
+  #              a tick is an observation, not the settlement candle
+  #              close).
+  # Left empty, the transport follows the settlement rule of the series:
+  # crypto -> cf_ws, gold/silver -> pyth_ws, an unknown series -> none.
+  transports:
+    btc: "cf_ws"
+    eth: "cf_ws"
+    xrp: "cf_ws"
+    sol: "cf_ws"
+    doge: "cf_ws"
+    bnb: "cf_ws"
+    hype: "cf_ws"
+    gold: "pyth_ws"
+    silver: "pyth_ws"
+  # The CF Benchmarks index ids of the crypto series.
+  cf_index_ids:
+    btc: "BRTI"
+    eth: "ETHUSD_RTI"
+    xrp: "XRPUSD_RTI"
+    sol: "SOLUSD_RTI"
+    doge: "DOGEUSD_RTI"
+    bnb: "BNBUSD_RTI"
+    hype: "HYPEUSD_RTI"
+  # The Pyth underlyings of the metal series.
+  pyth_underlyings:
+    gold: "Metal.Index.1OZGOLD/USD"
+    silver: "Metal.Index.SILVER/USD"
+  # How long a reading of the REST passthrough is reused.  Every request
+  # costs 50 read tokens, so it is read once per contract at most.
+  rest_cache_s: 900
+
+# ---------------------------------------------------------------------
 # The depth of the book around every entry and every take profit (P0-1).
 # It is written to its own file and never touches the journal, and it
 # never delays an alert: the capture runs in the background after the

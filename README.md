@@ -979,6 +979,10 @@ default).
 | `settlement.official_grace_s` | How long the bot waits for Kalshi to finalize a closed contract before it settles the alert from its own price and says so in the notes (default `120` s). |
 | `node.id` | The name of this machine in the alerts and in the notes of the journal (see 7.11). **Do not write it into the shared `config.yaml`** - both machines read the same file and would then have the same name. Use the environment variable `K15M_NODE_ID` instead. |
 | `node.alert_enabled` | `false` lets this machine record and measure but send no Telegram alert - the way to stop the second box from doubling every signal (see 7.11). `true` (the default) sends everything. |
+| `official.enabled` | Switch for the official reference sources (CF Benchmarks + Pyth, see 7.13). **Off by default** - with it off the bot opens no socket, sends no request and the journal stays byte for byte as it was. |
+| `official.transports` | The transport **per asset**: `cf_ws` (the CF Benchmarks websocket), `cf_rest` (the CF Benchmarks REST passthrough, 50 read tokens per request) or `pyth_ws` (the Pyth websocket). One global switch could only ever serve one of the two families - the crypto series live in the CF feed, the metal series in the Pyth feed. A series the bot does not know gets no transport. |
+| `official.cf_index_ids` / `official.pyth_underlyings` | Override the index ids of the CF Benchmarks feed (`BRTI` for BTC) or the underlying tickers of the Pyth feed (`Metal.Index.1OZGOLD/USD` for gold). Without an override the shipped values are used. |
+| `official.rest_cache_s` | How long a REST passthrough reading is cached (default **900** s = one contract window). Every request costs 50 read tokens, so it is read once per window and not per alert. |
 
 ### Adding another 15-minute series (SPX, WTI, copper, …)
 
@@ -1720,17 +1724,76 @@ What the bot does with them:
 
 What this does **not** close:
 
-* the raw CF Benchmarks RTI needs a licensed, authenticated feed - the bot
-  cannot read the sixty one-second prices itself.  What it can read is
-  Kalshi's own `expiration_value`, the price the contract was settled
-  against, which is published with the finalized market;
-* the official metal index needs the paid `pyth-indices` entitlement.  The bot
-  watches the spot feeds (`Metal.XAU/USD` / `Metal.XAG/USD`); the basis gap of
-  0.36 % - 1.70 % against the official index cannot be removed from this side;
+* the raw CF Benchmarks RTI is served by Kalshi itself - the websocket channel
+  `cfbenchmarks_value` publishes the sixty one-second prices and, in the final
+  minute before a close, the average over that minute.  It needs the Kalshi key
+  of the account and an entitlement for the CF passthrough; the client for it
+  exists (see 7.13) but is off by default and was never run against a live
+  feed.  What the bot can read without any of that is Kalshi's own
+  `expiration_value`, the price the contract was settled against, which is
+  published with the finalized market;
+* the official metal index needs the paid Pyth feed ($1,000 a month, the first
+  seven days free).  The bot watches the spot feeds (`Metal.XAU/USD` /
+  `Metal.XAG/USD`); the basis gap of 0.36 % - 1.70 % against the official index
+  cannot be removed from this side;
 * the switch is **off** in the shipped config, so the journal is still booked
   from the bot's own reading.  **P0-2 is not closed by this** - the
   reconciliation of the baseline (86 alerts) and of 2026-12-16 (51 alerts)
   against the official settlement is still missing.
+
+---
+
+### 7.13 The official reference sources (P2-2)
+
+Kalshi serves the official sources itself, so the **same key** that signs the
+REST calls opens the websocket channels - there is no second account to set
+up.  What is behind the three doors is what decides the series:
+
+| source | what it publishes | how it is read | the door |
+|---|---|---|---|
+| CF Benchmarks websocket | the index value, the trailing 60 s mean (`avg_60s_data`) and - **only in the last minute before a close** - the average over that minute (`last_60s_windowed_average_15min`) | channel `cfbenchmarks_value` (`cfbenchmarks_value_5hz` carries only BTC/ETH/SOL/XRP/DOGE) | the Kalshi key of the account |
+| CF Benchmarks REST passthrough | the same values, one request at a time | `GET /trade-api/v2/cfbenchmarks/values?id=BRTI` - the signature covers the path without the query string, and **every request costs 50 read tokens** | the Kalshi key **and** an entitlement for the passthrough |
+| Pyth websocket | the value of the underlying in its quoted unit (`value_usd`) | channel `pyth_value`, e.g. `Metal.Index.1OZGOLD/USD` | **$1,000 a month** (the first seven days are free) |
+
+Two facts of the protocol are worth knowing, because they decide what a
+reading may be used for:
+
+* the websocket handshake needs **signed headers even for the public
+  channels** (`KALSHI-ACCESS-KEY` / `-SIGNATURE` / `-TIMESTAMP`, the signature
+  covers `{timestamp_ms}GET/trade-api/ws/v2`).  A key without market data
+  permissions is enough - this bot never needs write permissions;
+* the crypto series settle against the CF Benchmarks RTI, which is the average
+  over the last minute before the close.  That is the one field the client
+  labels as a *settlement basis*.  The trailing mean and every Pyth tick are
+  only **observations**: the Pyth feed does not say when the exchange takes
+  its candle close, so a tick must never be presented as the settlement price.
+
+What the bot does with a reading (`k15m/official.py`, `official.enabled`):
+
+* **off by default.**  With the switch off the client opens no socket, sends
+  no request, does not even look up an index id - and the journal is byte for
+  byte what it was;
+* the transport is chosen **per asset** (`official.transports`), because one
+  global switch could only ever serve one family: the crypto series live in the
+  CF feed, the metal series in the Pyth feed, and a series the bot does not
+  know gets no feed of another series;
+* the reading travels into the **notes** column of the journal as text
+  (`official source observation 2651.50000000 (Pyth Metal.Index.1OZGOLD/USD)`),
+  so the journal keeps its 21 columns and the digits of the source are not
+  rounded on the way;
+* it decides **nothing**: no outcome, no P/L, no alert.  The verdict stays the
+  one of Kalshi.
+
+The REST passthrough does not document the shape of its payload, so the
+parser recognizes the few known shapes and gives up on anything else: an
+unknown document is not searched for a number that looks plausible - a wrong
+reference is worse than no reference.
+
+**What is still missing** (and why P0-2 stays open): the three doors above
+(the user's Kalshi key, the CF entitlement, the paid Pyth feed) and - above
+all - a run against a live feed.  The client has never read a live
+`cfbenchmarks_value` or `pyth_value` message, so nothing about it is proven
+in production.
 
 ---
 
@@ -1903,6 +1966,7 @@ k15m/
   depth.py          the order book depth sidecar (the fill behind a price)
   node.py           the identity of this machine (P1-6) and the mute switch
   settlement.py     the exchange rules of a 15-minute contract (P2-1): official reference price, close guard, settlement delay
+  official.py       the official reference sources (P2-2): CF Benchmarks REST + websocket, Pyth websocket - off by default
   bootstrap.py      environment bootstrap (SSL_CERT_FILE before aiohttp)
   main.py           CLI (live / paper / replay / demo / probe)
 scripts/
@@ -1962,5 +2026,7 @@ The short version:
   [docs/live-trading-plan.md](docs/live-trading-plan.md));
 * the two P2 items are **not closed** either: the exchange rules of the
   15-minute contract are now written down and guarded against a close
-  (see 7.12), but the official reference feed itself is not reachable from
-  this machine, and the keys of the account are still the user's to add.
+  (see 7.12), and a client for the official reference sources exists and is
+  off by default (see 7.13) - but it has never read a live feed, and the
+  three doors in front of it (the Kalshi key of the account, the CF
+  passthrough entitlement, the paid Pyth feed) are still the user's to open.
