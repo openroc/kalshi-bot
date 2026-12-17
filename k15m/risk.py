@@ -339,7 +339,11 @@ class RiskBook:
                 continue
             self.note_pnl(pnl, _row_ts(row))
 
-    def seed_from_rows(self, rows: Sequence[Dict[str, str]]) -> None:
+    def seed_from_rows(
+        self,
+        rows: Sequence[Dict[str, str]],
+        include_open_positions: bool = True,
+    ) -> None:
         """
         Rebuild the state of the book from the journal.
 
@@ -350,6 +354,12 @@ class RiskBook:
         Every row of the journal is one alert, so every row counts towards
         the daily alert limit - whether it is still open or already closed.
         The stake of an open row stays open until the row is closed.
+
+        ``include_open_positions=False`` books the counters of the rows
+        *without* opening a position for them.  That is what the rows of an
+        archived run need: the archive took them away from the bot, so the
+        bot will never settle them - booking their stake would be a phantom
+        exposure that blocks new alerts for a position nobody holds.
         """
         for row in rows:
             asset = str(row.get("asset", "") or "")
@@ -363,7 +373,7 @@ class RiskBook:
                 if pnl is not None:
                     self.note_pnl(pnl, ts)
                 continue
-            if stake is None:
+            if stake is None or not include_open_positions:
                 continue
             self.note_open(asset, stake, ts, count_alert=False)
 

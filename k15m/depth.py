@@ -87,6 +87,8 @@ DEPTH_COLUMNS = (
     "no_ask_depth3",
     "yes_levels",
     "no_levels",
+    "sampled_ts_iso",
+    "sample_delay_s",
 )
 
 #: How many levels of a side are summed up into the ``depth3`` columns.
@@ -186,6 +188,11 @@ class DepthSnapshot:
     yes_levels: int = 0
     no_levels: int = 0
     source: str = "rest_orderbook"
+    #: The moment the book was really read.  ``ts`` is the moment of the
+    #: event (the alert); the two are not the same, because the lookup is an
+    #: HTTP round trip that happens after the event.  ``None`` means "the same
+    #: moment as the event".
+    sampled_ts: Optional[float] = None
 
     # ------------------------------------------------------------ the helpers
     def exit_sample(self, direction: str) -> Optional[Dict[str, Any]]:
@@ -226,6 +233,13 @@ class DepthSnapshot:
     ) -> Dict[str, str]:
         """The sample as a row of the depth sidecar."""
         stamp = self.ts if ts is None else ts
+        # The book was read a little after the event happened - the lookup is
+        # an HTTP round trip.  Both stamps are stored: the event time (which
+        # is what the alert is matched by) and the sampling time (which is
+        # what the prices belong to).  A reader that only knows one of them
+        # must not confuse the two.
+        sampled = self.sampled_ts if self.sampled_ts is not None else stamp
+        delay = sampled - stamp
 
         def _num(value: Any) -> str:
             if value is None:
@@ -261,6 +275,8 @@ class DepthSnapshot:
             "no_ask_depth3": _num(self.no_ask_depth3),
             "yes_levels": str(self.yes_levels),
             "no_levels": str(self.no_levels),
+            "sampled_ts_iso": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(sampled)),
+            "sample_delay_s": f"{delay:.3f}",
         }
 
 
@@ -268,9 +284,14 @@ def parse_orderbook(
     payload: Any,
     ticker: str = "",
     ts: Optional[float] = None,
+    sampled_ts: Optional[float] = None,
 ) -> Optional[DepthSnapshot]:
     """
     The depth of one market out of an order book payload.
+
+    ``ts`` is the moment of the *event* (the alert), ``sampled_ts`` the moment
+    the book was really read - the two are a HTTP round trip apart, and the
+    prices belong to the second one.
 
     ``None`` when the payload holds no book at all - an empty answer, a 429 or
     a body that is not an order book.
@@ -324,6 +345,7 @@ def parse_orderbook(
         no_ask_depth3=_top_sizes(yes),
         yes_levels=len(yes),
         no_levels=len(no),
+        sampled_ts=None if sampled_ts is None else float(sampled_ts),
     )
 
 
@@ -343,6 +365,38 @@ class DepthRecorder:
         self.rows_written = 0
         self.errors = 0
 
+    def _header_is_current(self) -> bool:
+        """
+        Does the file on disk still carry the columns of this build?
+
+        A file that was written by an older build has a shorter header.  Rows
+        appended to it would be read as if they were in the current columns -
+        every value after the missing ones would be shifted into the wrong
+        column.  A wrong number that looks right is worse than no number, so
+        the recorder refuses to write into such a file.
+        """
+        try:
+            if not self.path.exists() or self.path.stat().st_size == 0:
+                return True
+            with self.path.open("r", newline="", encoding="utf-8") as fh:
+                header = fh.readline().strip()
+        except OSError as exc:
+            log.warning("could not read the header of %s: %s", self.path, exc)
+            return True
+        expected = ",".join(DEPTH_COLUMNS)
+        if header == expected:
+            return True
+        self.errors += 1
+        log.error(
+            "the depth file %s has the columns of an older build (%d instead of %d) - "
+            "nothing is written into it, otherwise the rows would be read in the "
+            "wrong columns. Move the file aside (or delete it) to start a new one.",
+            self.path,
+            len(header.split(",")),
+            len(DEPTH_COLUMNS),
+        )
+        return False
+
     def record(
         self,
         snapshot: Optional[DepthSnapshot],
@@ -357,6 +411,8 @@ class DepthRecorder:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             new_file = not self.path.exists() or self.path.stat().st_size == 0
+            if not new_file and not self._header_is_current():
+                return False
             with self.path.open("a", newline="", encoding="utf-8") as fh:
                 writer = csv.DictWriter(fh, fieldnames=list(DEPTH_COLUMNS))
                 if new_file:

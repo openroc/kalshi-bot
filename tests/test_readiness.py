@@ -78,6 +78,38 @@ def test_the_risk_item_is_closed_once_the_limits_have_numbers():
     assert "IN-SAMPLE" in item["caveat"]
 
 
+def test_a_partially_configured_risk_item_stays_open(tmp_path):
+    """
+    One number is not a risk control.
+
+    The item is only closed when every limit that was decided has a number,
+    so a configuration that lost one of them must not be reported as done.
+    """
+    import yaml
+
+    from k15m.config import Config
+
+    source = Path(__file__).resolve().parents[1] / "config.yaml"
+    raw = yaml.safe_load(source.read_text(encoding="utf-8"))
+    raw["risk"] = dict(raw.get("risk", {}) or {})
+    raw["risk"].pop("max_daily_loss_cents", None)
+    partial = tmp_path / "config.yaml"
+    partial.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    report = readiness.evaluate(config_path=partial)
+    item = next(item for item in report["items"] if item["id"] == "P0-4")
+
+    assert item["status"] == OPEN
+    assert "max_daily_loss_cents" in item["evidence"]
+    assert "P0-4" in report["open_ids"]
+
+    # The shipped configuration is complete, so it is closed.
+    shipped = readiness.evaluate()
+    shipped_item = next(item for item in shipped["items"] if item["id"] == "P0-4")
+    assert shipped_item["status"] == CLOSED
+    assert Config is not None
+
+
 def test_the_report_names_the_open_items():
     report = readiness.evaluate()
     lines = readiness.format_report(report)

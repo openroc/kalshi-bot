@@ -157,7 +157,7 @@ instead of the target price of the alert.
 
 | # | P0 | Status | What exists | What is missing |
 |---|---|---|---|---|
-| P0-1 | The take profit is a *modelled* fill | **open** | `k15m/provenance.py` labels every row (`tp_target`, `tp_observed`, `settled`, `open`) and offers `verify_fill_against_depth()`; the label lands in the sidecar columns, **not** in the live journal's `notes` yet; `k15m/depth.py` reads the order book around every entry and every take profit and writes it to its own sidecar (`logs/depth.csv`, 20 columns, the journal keeps its 21) | the capture was **switched on on 2026-12-17** (`depth.enabled: true`) and the Windows bot runs it since 11:40, but the sidecar only holds the alerts that were fired after that - the take profit is still booked from the target price instead of from the book, and the alerts of the past have no depth at all |
+| P0-1 | The take profit is a *modelled* fill | **open** | `k15m/provenance.py` labels every row (`tp_target`, `tp_observed`, `settled`, `open`) and offers `verify_fill_against_depth()`; the label lands in the sidecar columns, **not** in the live journal's `notes` yet; `k15m/depth.py` reads the order book around every entry and every take profit and writes it to its own sidecar (`logs/depth.csv`, 22 columns, the journal keeps its 21) | the capture was **switched on on 2026-12-17** (`depth.enabled: true`) and the Windows bot runs it since 11:40, but the sidecar only holds the alerts that were fired after that - the take profit is still booked from the target price instead of from the book, and the alerts of the past have no depth at all |
 | P0-2 | The settlement came from a different source than the bot | **open (the mechanism is in, the journal is not)** | `k15m/reconcile.py` compares every row against Kalshi's own result, the sidecar carries the official P/L and the fees, and `k15m/engine.py::_book_official` can book the official result into the journal (only `outcome`, `pnl_cents` and `notes` - the `settlement_price` column keeps the price the bot read itself; `scripts/claim_open_alerts_once.py` does the same offline and leaves a copy in `logs/backups/`), while `k15m/reclaim.py` re-adopts the alerts a restart left open | the live journals are still booked from the bot's own reading - the official settlement is a **sidecar**, not the journal - and the basis gap (0.16% median, 1.70% max) has not been measured on a sample that is big enough to act on |
 | P0-3 | The fee eats the positive expectation | **closed in code, not in the strategy** | the fee model, the fee-aware report, the fee columns of the sidecar | the baseline sample is **negative** after the fee (−4c direct, −70c non-direct); the strategy's after-fee expectation is still unproven |
 | P0-4 | No money and risk control | **closed in the configuration** | `k15m/risk.py`: per-trade cap, per-asset and total open exposure, daily loss circuit breaker, daily alert cap - all enforced *before* the alert is sent and before the journal row is written, and replayable over the journal | the values were decided on 2026-12-17 and written into `config.yaml` (40c / 40c / 100c / 150c / 100); they are **in-sample** (366 closed alerts over 6 trading days) and the bot still does not trade, so the limits only decide what may be advised |
@@ -206,9 +206,17 @@ profit - and writes it to its own file.
   100−P, and the liquidity behind that ask is the size of the NO bid.  A long
   YES is therefore *exited* into the YES bid and *entered* from the YES ask
   (= NO bid).
-* **The sidecar.**  `logs/depth.csv`, 20 columns, one row per sample.  The
+* **The sidecar.**  `logs/depth.csv`, 22 columns, one row per sample.  The
   alert journal keeps its 21 columns - the depth is a sidecar, so every reader
-  of the journal keeps working.
+  of the journal keeps working.  The last two columns say when the book was
+  really read (`sampled_ts_iso`) and how far that was from the event
+  (`sample_delay_s`): the lookup is a HTTP round trip, and a 15-minute crypto
+  book can move a cent inside it, so the prices belong to the sampling
+  moment and not to the moment of the alert.  A recorder refuses to write
+  into a file whose header is from an older build - a row under a shorter
+  header would be read in the wrong columns.  A live start moves such a file
+  aside into `logs/archive/depth-through-<stamp>.csv` and begins a new one, so
+  the capture keeps working after an upgrade and the old samples are kept.
 * **The timing.**  The capture runs as a background task with a 5 s timeout,
   *after* the alert was sent and the journal row was written.  A timeout, a
   429 or a broken book means no sample; it never delays an alert and never

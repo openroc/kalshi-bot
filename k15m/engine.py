@@ -30,7 +30,7 @@ import logging
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 from .config import Config
@@ -175,6 +175,7 @@ class Engine:
         dry_run: bool = False,
         clock=time.time,
         depth_recorder: Optional[Any] = None,
+        archived_rows: Optional[Sequence[Dict[str, str]]] = None,
     ) -> None:
         self.config = config
         self.settings = settings
@@ -184,6 +185,11 @@ class Engine:
             config.settings = settings
         self.telegram = telegram
         self.logbook = logbook
+        # The rows of the run that was archived when this process started
+        # (see ``k15m.archive``).  They are gone from the journal, so without
+        # them a restart would reset the counters of the day - and a daily
+        # loss limit that a restart resets is not a limit.
+        self._archived_rows: List[Dict[str, str]] = list(archived_rows or [])
         self.contracts: Dict[str, Contract] = contracts if contracts is not None else {}
         # Every contract we have seen, so an alert can still be settled after
         # the bot has rolled over to the next 15-minute window.
@@ -478,9 +484,22 @@ class Engine:
         except Exception:  # noqa: BLE001 - a broken journal must not stop the bot
             log.warning("could not seed the window alert counter", exc_info=True)
             return
+        # The rows of the previous run were archived when this process
+        # started, so they are not in the journal any more - but they are
+        # alerts of this window and must keep counting.
+        count += self._archived_alerts_since(start)
         if count:
             self._window_alerts[self._window_bucket(now)] = count
             log.info("window alert counter seeded from the journal: %d alert(s) so far", count)
+
+    def _archived_alerts_since(self, ts: float) -> int:
+        """How many of the archived rows of the last run are at or after ``ts``."""
+        count = 0
+        for row in self._archived_rows:
+            alert_ts = _alert_ts_of(row)
+            if alert_ts is not None and alert_ts >= ts:
+                count += 1
+        return count
 
     def _seed_risk_state(self) -> None:
         """
@@ -491,7 +510,15 @@ class Engine:
         same is true for the alerts of the day and for the positions that are
         still open - they are all read back from the journal, so the book is
         the same after a restart as it was before it.
+
+        The rows of the run that was archived at startup are not in the
+        journal any more, so they are seeded from the archive instead: their
+        P/L and their alert count belong to the day they were fired on.  They
+        do not open a position - the archive took them away from the bot, so
+        the bot will never settle them.
         """
+        if self._archived_rows:
+            self._risk.seed_from_rows(self._archived_rows, include_open_positions=False)
         if self.logbook is None:
             return
         try:
@@ -635,7 +662,12 @@ class Engine:
             log.debug("depth lookup for %s failed: %s", ticker, exc)
             return None
         try:
-            snapshot = parse_orderbook(payload, ticker=ticker, ts=now)
+            # The event time is ``now`` (the alert), the sampling time is the
+            # moment the answer came back: the two are a HTTP round trip
+            # apart and the prices belong to the second one.
+            snapshot = parse_orderbook(
+                payload, ticker=ticker, ts=now, sampled_ts=time.time()
+            )
         except Exception as exc:  # noqa: BLE001
             log.debug("could not read the depth of %s: %s", ticker, exc)
             return None

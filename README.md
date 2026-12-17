@@ -1421,7 +1421,7 @@ closes that gap for the alerts of the future: it reads the book around every
 entry and every take profit and writes it to its own file.
 
 **The journal does not change.**  It keeps its 21 columns; the depth goes into
-`logs/depth.csv` with 20 columns of its own, so every reader of the journal
+`logs/depth.csv` with 22 columns of its own, so every reader of the journal
 keeps working.
 
 ```text
@@ -1430,7 +1430,8 @@ yes_bid_cents, yes_bid_size, yes_bid_depth3,
 yes_ask_cents, yes_ask_size, yes_ask_depth3,
 no_bid_cents,  no_bid_size,  no_bid_depth3,
 no_ask_cents,  no_ask_size,  no_ask_depth3,
-yes_levels, no_levels
+yes_levels, no_levels,
+sampled_ts_iso, sample_delay_s
 ```
 
 | Column | Meaning |
@@ -1440,6 +1441,26 @@ yes_levels, no_levels
 | `*_size` | the size at the best price, **in contracts** - not in dollars (the API calls it `count_fp`) |
 | `*_depth3` | the summed size of the three best levels of that side |
 | `*_levels` | how many levels the side had |
+| `ts_iso` | the moment of the **event** - the alert, or the take profit.  This is the time the sample is matched by |
+| `sampled_ts_iso` | the moment the book was **really read**.  The lookup is a HTTP round trip that happens after the event, so the two are seconds apart |
+| `sample_delay_s` | how many seconds the two are apart |
+
+**Why the two times are written down.**  A 15-minute crypto market can move a
+whole cent between the alert and the answer of the order book: the first live
+capture of this bot showed an entry that the engine read at 38 ¢ while the
+book that came back a few seconds later already asked 62 ¢.  A row that only
+carried the time of the event would have attached those prices to the wrong
+moment, and a reader could not have seen it.  `ts_iso` therefore stays the time
+of the event (it is what the matching needs), and `sampled_ts_iso` says when
+the prices were true.
+
+**A file of an older build is not written into.**  The recorder compares the
+header of the file with the columns of this build and refuses to append when
+they differ: a row written under a shorter header would be read in the wrong
+columns - the size of the best bid would be read as the depth of three levels.
+A live start **moves such a file aside** into `logs/archive/depth-through-<stamp>.csv`
+and begins a new one, so the capture keeps working after an upgrade and the
+old samples are not lost.
 
 **Where the numbers come from.**  The public endpoint
 `GET /trade-api/v2/markets/{ticker}/orderbook` needs no API key and answers
@@ -1570,6 +1591,17 @@ path, the seeding after a restart and the offline replay all use that rule.
 
 **The limits count per machine.**  The Windows bot and the mac13 bot each keep
 their own counters, so together they may advise more than the limit allows.
+
+**A restart does not reset the day.**  Every live start archives the journal
+(see 7.4), so the rows of the day are no longer in the live file when the new
+process seeds its risk book - the daily loss and the daily alert count would
+start at zero and the breaker would be useless.  The archived rows are
+therefore read back and counted: the realized P/L of the day, the number of
+alerts and the window counter carry over.  The rows of the archive are
+**not** booked as open exposure - the archive took them away from the bot and
+the bot will never settle them, so booking their stake would be a phantom
+exposure that blocks new alerts for a position nobody holds.  The rows of the
+*live* journal are booked as they always were.
 
 ---
 

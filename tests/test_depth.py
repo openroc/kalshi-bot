@@ -165,6 +165,93 @@ def test_a_recorder_that_is_off_writes_nothing(tmp_path):
     assert not path.exists()
 
 
+# ------------------------------------------------------- the two time stamps
+
+def test_the_sample_says_when_the_book_was_read_and_not_only_when_the_event_was():
+    """
+    The lookup is a HTTP round trip: the book is read some seconds *after* the
+    alert.  A row that only carries the time of the event would attach the
+    prices of the sampling moment to the moment of the alert, and a reader
+    could not tell the two apart.
+    """
+    event_ts = 1000.0
+    sampled_ts = 1003.5
+    snapshot = parse_orderbook(
+        _payload(), ticker="KXTEST", ts=event_ts, sampled_ts=sampled_ts
+    )
+    assert snapshot is not None
+    row = snapshot.row(event="entry", asset="gold", direction="YES")
+    # The event time is unchanged: it is what the alert is matched by.
+    assert row["ts_iso"] == time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(event_ts))
+    # The sampling time is the moment the prices belong to.
+    assert row["sampled_ts_iso"] == time.strftime(
+        "%Y-%m-%dT%H:%M:%S", time.localtime(sampled_ts)
+    )
+    # And the delay between the two is written down, not guessed.
+    assert row["sample_delay_s"] == "3.500"
+
+
+def test_a_sample_without_a_sampling_time_falls_back_to_the_event_time():
+    snapshot = parse_orderbook(_payload(), ticker="KXTEST", ts=1000.0)
+    assert snapshot is not None
+    row = snapshot.row(event="entry")
+    assert row["sampled_ts_iso"] == row["ts_iso"]
+    assert row["sample_delay_s"] == "0.000"
+
+
+def test_the_new_columns_are_appended_at_the_end_of_the_sidecar():
+    """
+    A column that is added in the middle would move every value of the old
+    rows into another column: an old reader would read the size of the YES bid
+    as the depth of three levels.
+    """
+    assert DEPTH_COLUMNS[-2:] == ("sampled_ts_iso", "sample_delay_s")
+    # The old columns keep their places.
+    assert DEPTH_COLUMNS[:20] == (
+        "ts_iso",
+        "ticker",
+        "asset",
+        "event",
+        "direction",
+        "source",
+        "yes_bid_cents",
+        "yes_bid_size",
+        "yes_bid_depth3",
+        "yes_ask_cents",
+        "yes_ask_size",
+        "yes_ask_depth3",
+        "no_bid_cents",
+        "no_bid_size",
+        "no_bid_depth3",
+        "no_ask_cents",
+        "no_ask_size",
+        "no_ask_depth3",
+        "yes_levels",
+        "no_levels",
+    )
+
+
+def test_a_recorder_refuses_to_write_into_a_file_of_an_older_build(tmp_path):
+    """
+    A file whose header is shorter would read every row in the wrong columns.
+    The recorder writes nothing into it instead of writing wrong numbers.
+    """
+    path = tmp_path / "depth.csv"
+    path.write_text(
+        "ts_iso,ticker,asset,event,direction,source,yes_bid_cents\n"
+        "2026-12-17T11:52:48,KXTEST,gold,entry,YES,rest_orderbook,13.00\n",
+        encoding="utf-8",
+    )
+    recorder = DepthRecorder(path)
+    snapshot = parse_orderbook(_payload(), ticker="KXTEST", ts=1000.0)
+    assert recorder.record(snapshot, event="entry") is False
+    # The file is untouched: the old row is still there and nothing was added.
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    assert lines[0].startswith("ts_iso,ticker,asset,event")
+    assert recorder.errors == 1
+
+
 # ------------------------------------------------------------- the read guard
 
 def test_the_order_book_may_be_read_but_the_trading_endpoints_may_not():
@@ -293,6 +380,86 @@ def test_the_alert_does_not_wait_for_the_depth(config, tmp_path, monkeypatch):
         assert rows[0]["yes_bid_cents"] == "13.00"
 
     asyncio.run(_run())
+
+
+def test_the_engine_writes_down_when_the_book_was_read(config, tmp_path, monkeypatch):
+    """
+    The row of a live capture carries both times: the time of the alert and
+    the time the book was really read.  A reader must be able to see that the
+    prices belong to the later moment.
+    """
+    _only_gold(config)
+    _evaluator(monkeypatch)
+    depth_path = tmp_path / "depth.csv"
+    # The book is read at 1503.5 - three and a half seconds after the alert.
+    monkeypatch.setattr("k15m.engine.time.time", lambda: 1503.5)
+    engine = Engine(
+        config=config,
+        settings=SettingsStore(tmp_path / "settings.json"),
+        telegram=FakeTelegram(),
+        logbook=Logbook(tmp_path / "alerts.csv"),
+        contracts={"gold": _contract()},
+        series={"gold": series_from([(1500.0, 2650.0)])},
+        clock=lambda: 1500.0,
+        kalshi_client=SlowOrderBook(delay=0.0),
+        depth_recorder=DepthRecorder(depth_path),
+    )
+
+    async def _run() -> None:
+        await engine.tick(1500.0)
+        await engine.drain_depth_tasks()
+
+    asyncio.run(_run())
+    with depth_path.open("r", newline="", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 1
+    row = rows[0]
+    # Both stamps are there, and the delay between them is a number.
+    assert row["ts_iso"] == time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(1500.0))
+    assert row["sampled_ts_iso"] == time.strftime(
+        "%Y-%m-%dT%H:%M:%S", time.localtime(1503.5)
+    )
+    assert row["sample_delay_s"] == "3.500"
+
+
+def test_a_sidecar_of_an_older_build_is_moved_aside_on_the_start(tmp_path):
+    """
+    The capture has to keep working after an upgrade.  The old file is moved,
+    not deleted - its samples are the only record of those books.
+    """
+    from k15m.main import _rotate_stale_depth_file
+
+    path = tmp_path / "logs" / "depth.csv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "ts_iso,ticker,asset,event,direction,source,yes_bid_cents\n"
+        "2026-12-17T11:52:48,KXTEST,gold,entry,YES,rest_orderbook,13.00\n",
+        encoding="utf-8",
+    )
+
+    _rotate_stale_depth_file(str(path))
+
+    # The old file is gone from the way ...
+    assert not path.exists()
+    # ... and its rows are kept in the archive.
+    moved = list((tmp_path / "logs" / "archive").glob("depth-through-*.csv"))
+    assert len(moved) == 1
+    assert "13.00" in moved[0].read_text(encoding="utf-8")
+
+
+def test_a_sidecar_of_this_build_is_left_alone(tmp_path):
+    from k15m.main import _rotate_stale_depth_file
+    from k15m.depth import DepthRecorder
+
+    path = tmp_path / "logs" / "depth.csv"
+    recorder = DepthRecorder(path)
+    snapshot = parse_orderbook(_payload(), ticker="KXTEST", ts=1000.0)
+    assert recorder.record(snapshot, event="entry") is True
+
+    _rotate_stale_depth_file(str(path))
+
+    assert path.exists()
+    assert not (tmp_path / "logs" / "archive").exists()
 
 
 def test_the_journal_keeps_its_columns(config, tmp_path, monkeypatch):

@@ -280,6 +280,12 @@ def evaluate(
     """
     limits = risk_limits(config_path)
     limits_on = [name for name, value in limits.items() if value is not None]
+    # The item is only closed when *all* the limits that were decided are
+    # really on.  One number alone is not a risk control: a daily loss
+    # limit without a trade size, an exposure cap or an alert cap still
+    # lets one position be the whole book.
+    decided_limits = tuple(limits)
+    limits_complete = all(limits[name] is not None for name in decided_limits)
     depth = recorder_writes_depth()
     sidecar = depth_sidecar_exists()
 
@@ -376,7 +382,7 @@ def evaluate(
         P0Item(
             id="P0-4",
             title="there is no money and no risk control",
-            status=CLOSED if limits_on else OPEN,
+            status=CLOSED if limits_complete else OPEN,
             evidence=(
                 "k15m/risk.py implements the limits (single trade, open "
                 "exposure per asset and in total, daily loss circuit breaker, "
@@ -392,6 +398,16 @@ def evaluate(
                     + "."
                     if limits_on
                     else "No limit has a number: every limit is off."
+                )
+                + (
+                    "  All five limits that were decided are on."
+                    if limits_complete
+                    else "  NOT all the decided limits are on: missing "
+                    + ", ".join(
+                        name for name in decided_limits if limits[name] is None
+                    )
+                    + " - the item stays open until every one of them has a "
+                    "number."
                 )
                 + "  They were decided on 2026-12-17 from 366 closed alerts "
                 "over 6 trading days and written into config.yaml; the "
@@ -413,10 +429,10 @@ def evaluate(
                     "still open and can lose more.  The bot still does not "
                     "trade (P0-5): these limits only decide what may be "
                     "advised."
-                    if limits_on
+                    if limits_complete
                     else
-                    "the mechanism exists, the values do not - nobody has "
-                    "authorized a limit yet."
+                    "the mechanism exists, the values do not - not every "
+                    "limit has been authorized yet."
                 )
             ),
         ),
