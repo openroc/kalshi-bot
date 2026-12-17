@@ -156,8 +156,8 @@ instead of the target price of the alert.
 
 | # | P0 | Status | What exists | What is missing |
 |---|---|---|---|---|
-| P0-1 | The take profit is a *modelled* fill | **open** | `k15m/provenance.py` labels every row (`tp_target`, `tp_observed`, `settled`, `open`) and offers `verify_fill_against_depth()`; the journal's `notes` says so | the recorder writes no order book depth (`k15m/replay.py`), so *whether* a take profit would have been filled cannot be measured - only labelled |
-| P0-2 | The settlement came from a different source than the bot | **open (the mechanism is in, the journal is not)** | `k15m/reconcile.py` compares every row against Kalshi's own result, the sidecar carries the official P/L and the fees, and the engine / `k15m/reclaim.py` can book the official result into the journal (only `settlement_price`, `outcome`, `pnl_cents`, `notes`, with a backup before the write) | the live journals are still booked from the bot's own reading - the official settlement is a **sidecar**, not the journal - and the basis gap (0.16% median, 1.70% max) has not been measured on a sample that is big enough to act on |
+| P0-1 | The take profit is a *modelled* fill | **open** | `k15m/provenance.py` labels every row (`tp_target`, `tp_observed`, `settled`, `open`) and offers `verify_fill_against_depth()`; the label lands in the sidecar columns, **not** in the live journal's `notes` yet | the recorder writes no order book depth (`k15m/replay.py`), so *whether* a take profit would have been filled cannot be measured - only labelled |
+| P0-2 | The settlement came from a different source than the bot | **open (the mechanism is in, the journal is not)** | `k15m/reconcile.py` compares every row against Kalshi's own result, the sidecar carries the official P/L and the fees, and `k15m/engine.py::_book_official` can book the official result into the journal (only `outcome`, `pnl_cents` and `notes` - the `settlement_price` column keeps the price the bot read itself; `scripts/claim_open_alerts_once.py` does the same offline and leaves a copy in `logs/backups/`), while `k15m/reclaim.py` re-adopts the alerts a restart left open | the live journals are still booked from the bot's own reading - the official settlement is a **sidecar**, not the journal - and the basis gap (0.16% median, 1.70% max) has not been measured on a sample that is big enough to act on |
 | P0-3 | The fee eats the positive expectation | **closed in code, not in the strategy** | the fee model, the fee-aware report, the fee columns of the sidecar | the baseline sample is **negative** after the fee (−4c direct, −70c non-direct); the strategy's after-fee expectation is still unproven |
 | P0-4 | No money and risk control | **open** | `k15m/risk.py`: per-trade cap, per-asset and total open exposure, daily loss circuit breaker, daily alert cap - all default-off, all enforced *before* the alert is sent and before the journal row is written, and replayable over the journal | **no values are authorized**: `config.yaml` still has `max_open_exposure_cents: 0` (off) and no `max_trade_cents`, `max_total_exposure_cents`, `max_daily_loss_cents` or `max_daily_alerts` |
 | P0-5 | "Only alert" and "trade for real" are two different things | **open (engineering project, not a defect)** | the seam is written down: `k15m/readiness.py` lists the 10 requirements a real-trading bot has to meet | the whole path - orders, fills, positions, cancels, the money, the risk - does not exist, and this bot's read-only guard (`k15m/kalshi.py`) actively refuses it |
@@ -180,11 +180,13 @@ to it.  The recorder does not write the depth of the book
 (`k15m/replay.py`), so there is nothing to check the fill against - not in
 the journal, not in the 307 MB session recording.
 
-What exists is the labelling: `k15m/provenance.py` classifies every row
+What exists is the labelling: `k15m/provenance.py` classifies a row
 (`FILL_MODEL_TP_TARGET`, `TP_OBSERVED`, `SETTLED`, `OPEN`) and provides
 `verify_fill_against_depth(fill, depth, contracts)` for the day the depth is
-recorded.  Adding a depth column to the recorder is the only way to close
-this item, and that is a change to the live bots.
+recorded.  That label is produced on request and lands in the sidecar
+columns - the live journal does not carry it yet.  Adding a depth column to
+the recorder is the only way to close this item, and that is a change to the
+live bots.
 
 ### P0-4 in detail: the risk control that exists but is off
 

@@ -274,8 +274,9 @@ def evaluate(
                 "the size that was available at the target price is unknown.  "
                 "The journal books a take profit at exactly the target price "
                 "the alert asked for (k15m/engine.py, the take profit branch "
-                "of check_open_alerts).  k15m/provenance.py now labels every "
-                "row with the fill model it used."
+                "of check_open_alerts).  k15m/provenance.py can label every "
+                "row with the fill model it used, but that label lives in the "
+                "sidecar columns - the live journal does not carry it yet."
             ),
             closes_when=(
                 "the recorder writes the depth of the traded side and the take "
@@ -283,8 +284,8 @@ def evaluate(
                 "target price."
             ),
             caveat=(
-                "the label makes the assumption visible, it does not make the "
-                "fill real."
+                "the label can make the assumption visible, it does not make "
+                "the fill real."
             ),
         ),
         P0Item(
