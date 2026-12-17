@@ -116,12 +116,52 @@ def test_the_exit_warning_appears_close_to_the_expiry():
     assert exit_rejection_warning(1.0, 0) is None
 
 
+def test_the_rule_of_an_unknown_series_is_not_guessed():
+    """
+    A series the bot does not know gets no benchmark name.
+
+    SPX, WTI or copper are not the crypto RTI, so the rule stays unnamed
+    instead of labelling them with the benchmark of another series.
+    """
+    assert rule_for_asset("spx").key == "unknown"
+    assert rule_for_asset("btc").key == "cf_benchmarks"
+    assert rule_for_ticker("KXSPX15M-26DEC170100-00").key == "unknown"
+    market = {
+        "ticker": "KXSPX15M-26DEC170100-00",
+        "status": "finalized",
+        "expiration_value": "6120.55",
+    }
+    note = reference_note(market)
+    assert "official reference 6120.55" in note
+    assert "Kalshi official settlement" in note
+    assert "CF Benchmarks" not in note
+
+
+def test_the_official_price_keeps_the_digits_kalshi_wrote():
+    """The note carries the published value, not a re-formatted one."""
+    market = {"ticker": "KXBTC15M-26DEC170030-30", "expiration_value": "45055.847"}
+    note = reference_note(market)
+    assert "official reference 45055.847" in note
+
+
 def test_the_alert_window_has_to_match_the_contract_window():
     """The quota buckets are aligned to the epoch: only 900 s lines up."""
     assert CONTRACT_WINDOW_S == 900
     assert window_problem(900) is None
     assert window_problem(300) is not None
     assert window_problem(0) is not None
+
+
+def test_the_alert_window_may_span_several_contracts():
+    """
+    A window of 1800 s still starts at the contract quarters.
+
+    The buckets are aligned to the epoch, so a window that is a whole
+    number of contract windows keeps them on :00/:15/:30/:45.
+    """
+    assert window_problem(1800) is None
+    assert window_problem(2700) is None
+    assert window_problem(450) is not None
 
 
 def test_the_contract_carries_the_official_settlement():
@@ -365,6 +405,13 @@ def test_the_live_alert_falls_back_to_its_own_price(config, tmp_path, monkeypatc
     assert rows[0]["pnl_cents"] == "-10.0"
     assert rows[0]["settlement_price"] == "2650.0"
     assert "Kalshi had not finalized the market in time" in rows[0]["notes"]
+
+
+def test_a_grace_of_zero_does_not_wait(config, tmp_path):
+    """0 is a real value: the alert is settled from the bot's own price."""
+    config.raw["settlement"]["official_grace_s"] = 0
+    engine, _client = _engine(config, tmp_path)
+    assert engine._official_grace_s() == 0.0
 
 
 def test_without_the_switch_the_alert_is_booked_from_the_bots_price(config, tmp_path, monkeypatch):

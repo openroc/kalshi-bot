@@ -590,8 +590,19 @@ class Engine:
         return bool(self._settlement_cfg().get("use_official_result", False))
 
     def _official_grace_s(self) -> float:
-        """How long the bot waits for Kalshi to finalize a closed contract."""
-        return float(self._settlement_cfg().get("official_grace_s", 120) or 120)
+        """
+        How long the bot waits for Kalshi to finalize a closed contract.
+
+        ``0`` is a real value: it means "do not wait", so the alert is
+        settled from the bot's own price at once.
+        """
+        value = self._settlement_cfg().get("official_grace_s", 120)
+        if value is None:
+            return 120.0
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return 120.0
 
     def _check_window_alignment(self) -> None:
         """

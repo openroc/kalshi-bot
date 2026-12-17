@@ -141,7 +141,8 @@ risk:
 # the CF Benchmarks RTI - the mean of the sixty one-second prices of the
 # last minute; metals: the close of the one-minute Pyth metal index
 # candle), stops accepting orders at the close and finalizes the market
-# within seconds of it (measured on 2026-12-17: close + 7 s).
+# within seconds of it (measured on 2026-12-17: close + 7 s for the crypto
+# series, close + 22 s for the metal series).
 # ---------------------------------------------------------------------
 settlement:
   # No new alert is advised with less than this many minutes left on the

@@ -15,7 +15,8 @@ Everything Kalshi does with a 15-minute contract, in one place:
   (``MARKET_INACTIVE``).  An entry in the last minute or two of a window is
   therefore asymmetric: the fill risk and the settlement risk do not match.
 * **The settlement is finished within seconds of the close.**  Measured on the
-  2026-12-17 contracts: ``settlement_ts = close + 7 s``.
+  2026-12-17 contracts: ``settlement_ts = close + 7 s`` for the crypto series
+  and ``close + 22 s`` for the metal series.
   ``expected_expiration_time = close + 5 min`` is only the deadline Kalshi
   gives itself, not the rule.
 * The window of a contract is **900 seconds** and its quarters are the
@@ -95,24 +96,64 @@ SILVER_RULE = SettlementRule(
     ),
 )
 
+#: A series the bot does not know.  It has no benchmark to name, so it is
+#: not given one: the note says what Kalshi settled the contract against and
+#: stops there.
+UNKNOWN_RULE = SettlementRule(
+    key="unknown",
+    label="Kalshi",
+    official_reference="Kalshi official settlement",
+    description=(
+        "the benchmark of this series is not known to the bot, so only the "
+        "settlement of Kalshi itself is named"
+    ),
+)
+
+
+#: The crypto series the bot follows (KX*15M of btc, eth, xrp, sol, doge,
+#: bnb, hype).  They all settle against the CF Benchmarks RTI.
+CRYPTO_ASSETS = ("btc", "eth", "xrp", "sol", "doge", "bnb", "hype")
+
 #: The series that settle against a Pyth metal index.  Everything else is
-#: settled against the crypto RTI.
+#: settled against the crypto RTI - except a series this bot does not know,
+#: which is left unlabelled rather than given a wrong name.
 _ASSET_RULES = {"gold": GOLD_RULE, "silver": SILVER_RULE}
-_TICKER_RULES = {"KXGOLD": GOLD_RULE, "KXSILVER": SILVER_RULE}
+_TICKER_RULES = {
+    "KXGOLD": GOLD_RULE,
+    "KXSILVER": SILVER_RULE,
+    **{f"KX{asset.upper()}": CRYPTO_RULE for asset in CRYPTO_ASSETS},
+}
 
 
 def rule_for_asset(asset: Any) -> SettlementRule:
-    """The settlement rule of an asset (crypto RTI unless it is a metal)."""
-    return _ASSET_RULES.get(str(asset or "").strip().lower(), CRYPTO_RULE)
+    """
+    The settlement rule of an asset.
+
+    The crypto series settle against the CF Benchmarks RTI, the metal series
+    against a Pyth metal index.  An asset this bot does not know gets the
+    unknown rule: the official price is then labelled as the settlement of
+    Kalshi, without a claim about the benchmark behind it.
+    """
+    text = str(asset or "").strip().lower()
+    if text in _ASSET_RULES:
+        return _ASSET_RULES[text]
+    if text in CRYPTO_ASSETS:
+        return CRYPTO_RULE
+    return UNKNOWN_RULE
 
 
 def rule_for_ticker(ticker: Any) -> SettlementRule:
-    """The settlement rule of a ticker (the ticker prefix is the fallback)."""
+    """
+    The settlement rule of a ticker (the ticker prefix decides it).
+
+    A ticker of a series this bot does not know gets the unknown rule, so a
+    new series is never labelled with the benchmark of another one.
+    """
     text = str(ticker or "").strip().upper()
     for prefix, rule in _TICKER_RULES.items():
         if text.startswith(prefix):
             return rule
-    return CRYPTO_RULE
+    return UNKNOWN_RULE
 
 
 def _to_float(value: Any) -> Optional[float]:
@@ -127,6 +168,27 @@ def _to_float(value: Any) -> Optional[float]:
         return float(text)
     except ValueError:
         return None
+
+
+def official_reference_text(market: Optional[Mapping[str, Any]]) -> str:
+    """
+    The official settlement price as Kalshi wrote it ("" when unknown).
+
+    The value is published as a string with two decimals ("45055.84"), so it
+    is kept as it is: re-formatting it would only lose digits that Kalshi
+    may add later.
+    """
+    if not isinstance(market, Mapping):
+        return ""
+    for key in ("expiration_value", "expiration_value_dollars"):
+        if key in market:
+            raw = market.get(key)
+            if raw is None or isinstance(raw, bool):
+                continue
+            text = str(raw).strip().replace("$", "").replace(",", "")
+            if text and text not in ("None", "null"):
+                return text
+    return ""
 
 
 def official_reference_price(market: Optional[Mapping[str, Any]]) -> Optional[float]:
@@ -180,7 +242,8 @@ def settlement_delay_s(market: Optional[Mapping[str, Any]]) -> Optional[float]:
     """
     How many seconds after the close Kalshi settled the market.
 
-    Measured on the 2026-12-17 contracts: 7 s.
+    Measured on the 2026-12-17 contracts: 7 s for the crypto series, 22 s
+    for the metal series.
     """
     if not isinstance(market, Mapping):
         return None
@@ -244,14 +307,15 @@ def window_problem(alert_window_s: Any) -> Optional[str]:
 
     The quota buckets are aligned to the epoch, so they start at :00, :15,
     :30 and :45 - the quarters of the Kalshi 15-minute contracts - only
-    while the window is 900 s long.
+    while the window is a whole number of contract windows (900 s, 1800 s,
+    ...).  With 900 s every bucket is exactly one contract window.
     """
     window = _to_float(alert_window_s)
     if window is None:
         return "the alert window is not a number"
     if window <= 0:
         return "the alert window must be a positive number of seconds"
-    if int(window) != CONTRACT_WINDOW_S:
+    if window % CONTRACT_WINDOW_S != 0:
         return (
             f"the alert window is {window:g} s, but a Kalshi 15-minute "
             f"contract is {CONTRACT_WINDOW_S} s - the per-window quota then "
@@ -270,11 +334,9 @@ def reference_note(
     21 columns, so the official price travels as text next to the marker
     that says where the outcome came from.
     """
-    price = official_reference_price(market)
-    if price is None:
+    price = official_reference_text(market)
+    if not price:
         return ""
     if rule is None:
         rule = rule_for_ticker((market or {}).get("ticker", ""))
-    # The official price is rounded to two decimals (that is the rule for the
-    # crypto RTI), so it is written with two decimals as well.
-    return f"official reference {price:.2f} ({rule.official_reference})"
+    return f"official reference {price} ({rule.official_reference})"

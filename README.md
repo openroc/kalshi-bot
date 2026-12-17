@@ -1682,9 +1682,9 @@ are written down now in `k15m/settlement.py` - pure functions, no network:
    order that is placed in the last minutes before the close can be rejected
    with `MARKET_INACTIVE`.
 3. **The settlement takes seconds, not minutes.**  Measured on the
-   2026-12-17 contracts: `settlement_ts = close + 7 s`.
-   `expected_expiration_time = close + 5 min` is only the deadline Kalshi
-   gives itself, not the rule.
+   2026-12-17 contracts: `settlement_ts = close + 7 s` for the crypto series
+   and `close + 22 s` for the metal series.  `expected_expiration_time =
+   close + 5 min` is only the deadline Kalshi gives itself, not the rule.
 
 What the bot does with them:
 
@@ -1701,9 +1701,10 @@ What the bot does with them:
 * **The exit reminder** now says when the exit cannot be promised: close to
   the expiry the same `MARKET_INACTIVE` rule can reject the closing order, so
   the advisory says that holding to expiry is the safer choice.
-* **The window alignment.**  `risk.alert_window_s` (900 s) has to be the
-  length of a contract window, otherwise the per-window alert quota does not
-  line up with the contract quarters (`:00 / :15 / :30 / :45`).  The bot
+* **The window alignment.**  `risk.alert_window_s` has to be a whole number
+  of contract windows (900 s in the shipped config; with 900 s every quota
+  bucket is exactly one contract), otherwise the per-window alert quota does
+  not line up with the contract quarters (`:00 / :15 / :30 / :45`).  The bot
   warns at startup when it does not; it does not change the behaviour.
 * **The official settlement - off by default**
   (`settlement.use_official_result`): with the switch on, a live alert waits
@@ -1713,7 +1714,9 @@ What the bot does with them:
   `settlement.official_grace_s` (120 s) the bot falls back to its own price and
   says so in the notes.  The official price travels into the notes column as
   `official reference 45055.84 (CF Benchmarks RTI)` - the journal keeps its 21
-  columns.
+  columns.  A series the bot does not know (SPX, WTI, copper) gets no
+  benchmark name at all: the note says `Kalshi official settlement` instead of
+  the benchmark of another series.
 
 What this does **not** close:
 
