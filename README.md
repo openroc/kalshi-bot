@@ -48,8 +48,8 @@ Optional **filters** (each on/off; when on, **all** of them must agree):
 
 **Reliability:** one alert per setup per contract window (cooldown), plus a
 per-asset cooldown, an hourly cap and a **per-window cap** (at most 2 alerts
-per 15-minute window, see 4); two optional per-contract guards (one setup
-per contract, an open exposure cap - both off by default, see 4); a Telegram
+per 15-minute window, see 4); two per-contract guards (one setup per contract
+- off; an open exposure cap - 40c since 2026-12-17, see 4 and 7.10); a Telegram
 health message when a feed
 disconnects or goes stale — naming the cause (missing key, timeout, …) on both
 sides (price feed *and* market feed), since either one stops every alert;
@@ -522,6 +522,12 @@ Each setup block may carry a stop level, in two ways:
 `stop_loss_pct` a share of it. The absolute value wins when both are set.
 Both are **off by default** (the shipped config sets neither).
 
+**The stop loss is a reminder, not a risk control.**  It sends a Telegram
+message and nothing else: it does not refuse a further alert, it does not
+close anything and it does not enter the risk layer of `k15m/risk.py`.  It
+was left off on 2026-12-17, when the risk limits were given their numbers,
+because its effect has never been measured.
+
 When the alert is on and the position loses too much, the bot sends one
 message per alert:
 
@@ -612,9 +618,10 @@ momentum: open exposure 20c + 12c > cap 30c
 The **first alert of an asset always goes through** - the cap limits the
 *additional* ones, so a single position is never blocked by its own size.
 
-It is also **off by default** (`0`). On the recorded journal it refuses
-**nothing at all**: at 20¢, 25¢, 30¢, 40¢ and 50¢ the number of refused
-alerts is 0, because the shipped rules (fade off, momentum entry ≥ 12¢)
+It is **on since 2026-12-17** (`risk.max_open_exposure_cents: 40`, measured on
+366 closed alerts over 6 trading days - see 7.10). On the recorded journal it
+refuses **nothing at all**: at 20¢, 25¢, 30¢, 40¢ and 50¢ the number of
+refused alerts is 0, because the shipped rules (fade off, momentum entry ≥ 12¢)
 never leave much open at the same time. It only earns its keep if you
 switch the fade back on or loosen the momentum floor - so it is a guard for
 a future configuration, not a fix for a recorded loss. Like every other
@@ -956,10 +963,14 @@ default).
 | `risk.max_alerts_per_window` / `risk.alert_window_s` | Cap on the alerts per window across **all** assets (`2` per `900` s in the shipped config, `0` = no cap). The windows are aligned to the contract quarters. The counter is per machine, not global (see 4). |
 | `health.re_notify_s` | How often an unchanged feed problem is repeated. The **first** message of an outage always goes out; after that the same problem is repeated with this interval (`21600` s = 6 h in the shipped config, `0` = one message per outage and nothing more). The old hard-coded 600 s meant ~600 messages a day for the two permanently dead metal feeds. |
 | `risk.one_setup_per_contract` | `true` lets only the first setup keep a contract, so two setups (or two opposite sides) cannot advise on the same contract. `false` in the shipped config (see 4). |
-| `risk.max_open_exposure_cents` | Cap on the open exposure of one asset, in cents - the sum of the entry prices of its alerts that are still open. `0` = no cap; the first alert of an asset always goes through. Per machine (see 4). |
+| `risk.max_open_exposure_cents` | Cap on the open exposure of one asset, in cents - the sum of the entry prices of its alerts that are still open. `0` = no cap; the first alert of an asset always goes through. Per machine (see 4). **`40` in the shipped config since 2026-12-17** (see 7.10). |
+| `risk.max_trade_cents` | The biggest stake one alert may risk, in cents. `0` = no cap. **`40` in the shipped config since 2026-12-17** (see 7.10). |
+| `risk.max_total_exposure_cents` | The biggest open exposure over all assets, in cents. `0` = no cap. **`100` in the shipped config since 2026-12-17** (see 7.10). |
+| `risk.max_daily_loss_cents` | The daily circuit breaker: at or below −Xc of realized daily P/L no further alert is advised. `0` = no breaker. **`150` in the shipped config since 2026-12-17** (see 7.10). |
+| `risk.max_daily_alerts` | The biggest number of alerts of one day. `0` = no cap. **`100` in the shipped config since 2026-12-17** (see 7.10). |
 | `<asset>.setups.<setup>.stop_loss_cents` | Distance from the entry price, in cents, at which the bot sends the **exit reminder**. `0`/absent = no reminder. The bot never closes anything (see 4). |
 | `<asset>.setups.<setup>.stop_loss_pct` | The same level as a percentage of the entry price (e.g. `30` = 30 % below the entry). `stop_loss_cents` wins when both are set. `stop_loss_pct` is a percentage **of the entry price**, not of the contract value (see 4). |
-| `depth.enabled` | Capture the order book depth around every entry and every take profit (see 7.9). **Off by default** - a missing key and `false` mean the same thing. |
+| `depth.enabled` | Capture the order book depth around every entry and every take profit (see 7.9). Off by default in the code - a missing key and `false` mean the same thing. **On in the shipped config since 2026-12-17.** |
 | `depth.csv` | Where the depth samples go (default `logs/depth.csv`). |
 
 ### Adding another 15-minute series (SPX, WTI, copper, …)
@@ -1477,7 +1488,7 @@ $env:KALSHI_PROXY="http://127.0.0.1:1080"   # only needed on a blocked network
 .\.venv\Scripts\python.exe scripts\probe_depth.py
 ```
 
-**It is off by default.**  Turn it on with
+**It is off by default in the code.**  Turn it on with
 
 ```yaml
 depth:
@@ -1486,7 +1497,9 @@ depth:
 ```
 
 and restart the bot.  Until then the file does not exist and the capture does
-not happen.
+not happen.  **The shipped config has it on since 2026-12-17** - the Windows
+bot was restarted with it at 11:40, the mac13 bot still runs the old
+configuration until it is deployed.
 
 **The reconciliation reads it back.**  With the sidecar in place the
 reconciliation gains eight columns *at the end* of its output
@@ -1508,6 +1521,55 @@ The read-only guard is not weakened by this: `GET /markets/{ticker}/orderbook`
 is the one path that was let through, every order, portfolio and cancel
 endpoint is still refused (`k15m/kalshi.py::_assert_read_only`), and the tests
 check both.
+
+---
+
+### 7.10 The risk limits and the numbers they were given (`risk`)
+
+The risk layer decides **what may be advised** - it never sends an order.
+The engine consults it *before* the alert goes out and before the journal row
+is written, so a blocked alert leaves no trace in the journal either.
+
+The limits were decided on 2026-12-17 from the recorded journal: **366 closed
+alerts over 6 trading days** (2026-12-12 … 2026-12-17), with the daily P/L
+−59c / −241c / +83c / +325c / +507c / +137c and the worst day −241c.
+
+| key | shipped value | what the sample says |
+|---|---|---|
+| `risk.max_trade_cents` | **40** | the biggest entry of the sample was 40c, so it blocked nothing (35c would have blocked 19 alerts, 30c 49) |
+| `risk.max_open_exposure_cents` | **40** | 30c / 40c / 60c all blocked nothing; 20c would have blocked 2 alerts |
+| `risk.max_total_exposure_cents` | **100** | the peak open exposure of the sample was 88c, so it blocked nothing (80c would have blocked 2) |
+| `risk.max_daily_loss_cents` | **150** | blocked 47 alerts whose own P/L was −71c and narrowed the worst day from −241c to −170c |
+| `risk.max_daily_alerts` | **100** | the busiest day had 91 alerts, so it blocked nothing; a cap of 80 would have blocked 17 alerts that went on to win +175c |
+| `risk.contracts_per_alert` | 1 | the paper model of the bot: one contract per alert |
+
+Replaying the whole journal with the shipped configuration:
+
+```powershell
+.\.venv\Scripts\python.exe -m k15m.risk --logbook logs\alerts.csv --config config.yaml
+```
+
+gives 366 alerts, 319 advised and **47 blocked - all by the daily breaker, all
+of them on 2026-12-13**.  Not one alert was blocked by the three size limits:
+on this sample they are insurance, not a brake.
+
+**These numbers are in-sample.**  They describe those six days; they are not a
+claim about the next one.  The sample clears the bar of a threshold change
+(30 closed alerts and 3 trading days), but six days of one kind of market is
+not a regime - they should be revisited when the journal has grown.
+
+**The day can still end below the limit.**  The breaker trips when the
+realized P/L of the day is at or below −150c, and the alert that trips it is
+still open and can lose more (the worst single trade of the sample was
+−37c).  That is where the −170c of 2026-12-13 comes from.
+
+**The realized P/L of a day is booked on the day of the alert**, not on the
+day the contract closed - the journal has no close timestamp, and after a
+restart the day of the alert is the only one that is still known.  The live
+path, the seeding after a restart and the offline replay all use that rule.
+
+**The limits count per machine.**  The Windows bot and the mac13 bot each keep
+their own counters, so together they may advise more than the limit allows.
 
 ---
 
@@ -1670,7 +1732,7 @@ k15m/
   report.py         read-only P/L report over the journal
   setup_stats.py    per-setup statistics + the sample gate (n >= 30, days >= 3)
   fees.py           the official Kalshi fee model (taker/maker, buy/sell, Decimal)
-  risk.py           the risk limits (per trade, exposure, daily loss) - all default off
+  risk.py           the risk limits (per trade, exposure, daily loss) - off without a number, on in the shipped config
   provenance.py     where a row's verdict came from (model fill / official settlement)
   readiness.py      the checklist a real-trading bot would have to meet (fails closed)
   reconcile.py      read-only comparison against Kalshi's official results
@@ -1707,7 +1769,7 @@ refuses the order, the trade, the portfolio, the cancel and the FCM
 endpoints, and the test suite checks that it does.
 
 Before that changes, the risk review of 2026-12-16 has to be worked through.
-Its result - what is closed, what is still open (four of the five P0 items
+Its result - what is closed, what is still open (three of the five P0 items
 are), the fee-corrected numbers of the official settlement, the correction of
 the whole-cent reading of the price table, and the checklist a real-trading
 bot would have to meet - is in **[docs/live-trading-plan.md](docs/live-trading-plan.md)**.
@@ -1719,9 +1781,12 @@ The short version:
   **−70c** (non-direct), and the 51 alerts of 2026-12-16 net **+178c** or
   **+139c**.  Both samples are below the gate of 30 closed alerts over 3
   trading days, so neither of them may move a threshold;
-* the take profit in the journal is a **model** fill - the recorder writes no
-  order book depth, so whether it would have been filled is not measured;
-* the risk limits exist in `k15m/risk.py` but every one of them is off, and
-  the values that would turn them on have not been authorized;
+* the take profit in the journal is a **model** fill - the order book depth is
+  captured in its own sidecar since 2026-12-17, but the take profit is still
+  booked from the target price, so whether it would have been filled is not
+  measured for the alerts of the past;
+* the risk limits exist in `k15m/risk.py` and were given their numbers on
+  2026-12-17 (40c / 40c / 100c / 150c / 100, measured in-sample on 366
+  closed alerts over 6 trading days - see 7.10);
 * `python -m k15m.readiness` is the gate: it lists the ten requirements and
   exits 1 while any of them is open.

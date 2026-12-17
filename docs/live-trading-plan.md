@@ -2,17 +2,18 @@
 
 This is the write-up of the risk review of 2026-12-16 and of what was done
 about it in the code.  It is deliberately explicit about what is **closed**
-and what is **not**: four of the five P0 items are still open (P0-1, P0-2,
-P0-4, P0-5).  Of those four, one needs new measurement (P0-1), one needs
-numbers that only you can authorize (P0-4), one needs a sample that is big
-enough to act on (P0-2), and one is a separate engineering project rather
-than a defect (P0-5).
+and what is **not**: three of the five P0 items are still open (P0-1, P0-2,
+P0-5).  Of those three, one needs new measurement (P0-1), one needs a sample
+that is big enough to act on (P0-2), and one is a separate engineering
+project rather than a defect (P0-5).
 
 Nothing in this document changes what the bot does.  The bot still only
-alerts.  Every new capability is default-off, and the review that produced
-this document was carried out on a bot that was running live on two machines.
+alerts.  Two things were switched on on 2026-12-17, both by an explicit
+decision and both measured first: the risk limits of P0-4 (they decide what
+may be *advised*) and the depth capture of P0-1 (it writes its own file and
+never touches an alert).
 
-**Four of the five P0 items are still open** (P0-1, P0-2, P0-4, P0-5);
+**Three of the five P0 items are still open** (P0-1, P0-2, P0-5);
 `python -m k15m.readiness` says so and exits 1.
 
 ---
@@ -156,20 +157,20 @@ instead of the target price of the alert.
 
 | # | P0 | Status | What exists | What is missing |
 |---|---|---|---|---|
-| P0-1 | The take profit is a *modelled* fill | **open** | `k15m/provenance.py` labels every row (`tp_target`, `tp_observed`, `settled`, `open`) and offers `verify_fill_against_depth()`; the label lands in the sidecar columns, **not** in the live journal's `notes` yet; `k15m/depth.py` reads the order book around every entry and every take profit and writes it to its own sidecar (`logs/depth.csv`, 20 columns, the journal keeps its 21) | the capture is **off by default** and no bot has been restarted with it on, so the sidecar is still empty; the take profit is still booked from the target price instead of from the book, and the alerts of the past have no depth at all |
+| P0-1 | The take profit is a *modelled* fill | **open** | `k15m/provenance.py` labels every row (`tp_target`, `tp_observed`, `settled`, `open`) and offers `verify_fill_against_depth()`; the label lands in the sidecar columns, **not** in the live journal's `notes` yet; `k15m/depth.py` reads the order book around every entry and every take profit and writes it to its own sidecar (`logs/depth.csv`, 20 columns, the journal keeps its 21) | the capture was **switched on on 2026-12-17** (`depth.enabled: true`) and the Windows bot runs it since 11:40, but the sidecar only holds the alerts that were fired after that - the take profit is still booked from the target price instead of from the book, and the alerts of the past have no depth at all |
 | P0-2 | The settlement came from a different source than the bot | **open (the mechanism is in, the journal is not)** | `k15m/reconcile.py` compares every row against Kalshi's own result, the sidecar carries the official P/L and the fees, and `k15m/engine.py::_book_official` can book the official result into the journal (only `outcome`, `pnl_cents` and `notes` - the `settlement_price` column keeps the price the bot read itself; `scripts/claim_open_alerts_once.py` does the same offline and leaves a copy in `logs/backups/`), while `k15m/reclaim.py` re-adopts the alerts a restart left open | the live journals are still booked from the bot's own reading - the official settlement is a **sidecar**, not the journal - and the basis gap (0.16% median, 1.70% max) has not been measured on a sample that is big enough to act on |
 | P0-3 | The fee eats the positive expectation | **closed in code, not in the strategy** | the fee model, the fee-aware report, the fee columns of the sidecar | the baseline sample is **negative** after the fee (−4c direct, −70c non-direct); the strategy's after-fee expectation is still unproven |
-| P0-4 | No money and risk control | **open** | `k15m/risk.py`: per-trade cap, per-asset and total open exposure, daily loss circuit breaker, daily alert cap - all default-off, all enforced *before* the alert is sent and before the journal row is written, and replayable over the journal | **no values are authorized**: `config.yaml` still has `max_open_exposure_cents: 0` (off) and no `max_trade_cents`, `max_total_exposure_cents`, `max_daily_loss_cents` or `max_daily_alerts` |
+| P0-4 | No money and risk control | **closed in the configuration** | `k15m/risk.py`: per-trade cap, per-asset and total open exposure, daily loss circuit breaker, daily alert cap - all enforced *before* the alert is sent and before the journal row is written, and replayable over the journal | the values were decided on 2026-12-17 and written into `config.yaml` (40c / 40c / 100c / 150c / 100); they are **in-sample** (366 closed alerts over 6 trading days) and the bot still does not trade, so the limits only decide what may be advised |
 | P0-5 | "Only alert" and "trade for real" are two different things | **open (engineering project, not a defect)** | the seam is written down: `k15m/readiness.py` lists the 10 requirements a real-trading bot has to meet | the whole path - orders, fills, positions, cancels, the money, the risk - does not exist, and this bot's read-only guard (`k15m/kalshi.py`) actively refuses it |
 
-Nothing in this table may be read as "the bot is ready to trade".  P0-1,
-P0-4 and P0-5 are open, P0-2 is open because the journal itself is still
+Nothing in this table may be read as "the bot is ready to trade".  P0-1 and
+P0-5 are open, P0-2 is open because the journal itself is still
 booked from the bot's reading, and P0-3 is only closed as far as the
 *measurement* goes.
 
 `python -m k15m.readiness` is the authority on this table and it is
-deliberately more conservative than the code: it reports **4 P0 items open
-(P0-1, P0-2, P0-4, P0-5)** and exits 1.
+deliberately more conservative than the code: it reports **3 P0 items open
+(P0-1, P0-2, P0-5)** and exits 1.
 
 ### P0-1 in detail: the take profit is a model
 
@@ -186,7 +187,7 @@ What exists is the labelling: `k15m/provenance.py` classifies a row
 recorded.  That label is produced on request and lands in the sidecar
 columns - the live journal does not carry it yet.
 
-### P0-1 in detail: the depth capture (built, off, not deployed)
+### P0-1 in detail: the depth capture (built, switched on, filling up)
 
 `k15m/depth.py` is the piece that was missing: it reads the book of the
 market at the two moments that matter - the entry of an alert and its take
@@ -212,9 +213,12 @@ profit - and writes it to its own file.
   *after* the alert was sent and the journal row was written.  A timeout, a
   429 or a broken book means no sample; it never delays an alert and never
   costs a journal row.
-* **The switch.**  `depth.enabled` in `config.yaml`, **off by default**.  No
-  bot has been restarted with it on yet, so the sidecar does not exist and
-  the reconciliation prints `no depth sidecar`.
+* **The switch.**  `depth.enabled` in `config.yaml`, **off by default in the
+  code**.  It was switched on on 2026-12-17 (`depth.enabled: true`,
+  `depth.csv: logs/depth.csv`) and the Windows bot was restarted with it at
+  11:40; the mac13 bot still runs the old configuration until it is
+  deployed.  The sidecar only holds the alerts that were fired after the
+  switch, and it only exists once the first alert has fired.
 * **The read-back.**  `k15m.reconcile --depth-file logs/depth.csv` adds eight
   columns at the end of its output and sets `depth_verified` to `yes` only
   when the depth says the exit was fillable (`fillable` / `not_fillable` /
@@ -222,11 +226,14 @@ profit - and writes it to its own file.
 * **The matching.**  The capture runs *after* the alert was journalled, so the
   sample of an alert lies a little later than the alert itself.  The reader
   therefore looks **forward**: the entry sample is the first entry sample of
-  that ticker at or after the alert (within 5 minutes), the exit sample the
-  first exit sample at or after that entry sample (within 2 hours).  A ticker
-  that is alerted twice has two entries and two exits, and each alert gets its
-  own pair.  When there is no sample in the window the answer is "no depth" -
-  the book of an earlier alert is never borrowed.
+  that ticker at or after the alert (within 60 seconds), the exit sample the
+  first exit sample at or after that entry sample (within 2 hours, and never
+  past the expiry of the contract that the row says the position had).  A
+  ticker that is alerted twice has two entries and two exits, and each alert
+  gets its own pair.  When there is no sample in the window the answer is "no
+  depth" - the book of an earlier alert is never borrowed.  A contract that
+  was settled at the expiry has no exit sample at all: it was never sold into
+  a book.
 * **The guard.**  `GET /markets/{ticker}/orderbook` is the one path the
   read-only guard lets through; orders, portfolio, cancels and everything else
   are still refused, and the tests check it.
@@ -238,21 +245,45 @@ What this does **not** do: it does not change how a take profit is booked (it
 is still booked at the target price), it does not reach the alerts of the
 past, and it does not close P0-1.
 
-### P0-4 in detail: the risk control that exists but is off
+### P0-4 in detail: the risk limits and the numbers they were given
 
 `k15m/risk.py` reads the `risk` section of `config.yaml`:
 
-| key | meaning | default |
-|---|---|---|
-| `max_trade_cents` | the biggest stake one alert may risk | off |
-| `max_open_exposure_cents` | the biggest open exposure per asset (the rule the engine already had) | off (0) |
-| `max_total_exposure_cents` | the biggest open exposure over all assets | off |
-| `max_daily_loss_cents` | the daily circuit breaker: at or below −Xc of realized P/L no further alert is advised | off |
-| `max_daily_alerts` | the biggest number of alerts of one day | off |
-| `contracts_per_alert` | how many contracts one alert stakes | 1 |
+| key | meaning | value (2026-12-17) | what the sample says |
+|---|---|---|---|
+| `max_trade_cents` | the biggest stake one alert may risk | **40c** | the biggest entry of the sample was 40c, so it blocked nothing (35c would have blocked 19 alerts, 30c 49) |
+| `max_open_exposure_cents` | the biggest open exposure per asset (the rule the engine already had) | **40c** | 30c, 40c and 60c all blocked nothing; 20c would have blocked 2 alerts |
+| `max_total_exposure_cents` | the biggest open exposure over all assets | **100c** | the peak of the sample was 88c, so it blocked nothing (80c would have blocked 2) |
+| `max_daily_loss_cents` | the daily circuit breaker: at or below −Xc of realized P/L no further alert is advised | **150c** | blocked 47 alerts whose own P/L was −71c and narrowed the worst day from −241c to −170c |
+| `max_daily_alerts` | the biggest number of alerts of one day | **100** | the busiest day had 91, so it blocked nothing; a cap of 80 would have blocked 17 alerts that went on to win +175c |
+| `contracts_per_alert` | how many contracts one alert stakes | 1 | the paper model of the bot |
 
-A missing key and a zero mean the same thing: the limit is off.  Nothing in
-`config.yaml` was changed, so the live bots behave exactly as before.
+A missing key and a zero still mean the same thing: the limit is off.  These
+five numbers were measured on the recorded journal - 366 closed alerts over
+6 trading days (2026-12-12 … 2026-12-17) - before they were written down.
+
+**They are in-sample numbers.**  They describe those six days; they are not
+a claim about the next one.  The sample clears the bar of a threshold change
+(30 closed alerts and 3 trading days), but six days of one kind of market is
+not a regime.
+
+**The day still ends below −150c.**  The breaker trips when the realized P/L
+of the day is at or below −150c, and the alert that trips it is still open
+and can lose more - the worst single trade of the sample was −37c.  That is
+where the −170c of 2026-12-13 comes from, and it is why the numbers above
+cannot be read as "the loss of a day is never worse than the limit".
+
+**What the limits cost on the sample.**  Replaying the whole journal with
+the shipped configuration:
+
+```powershell
+.\.venv\Scripts\python.exe -m k15m.risk --logbook logs\alerts.csv --config config.yaml
+```
+
+gives 366 alerts, 319 advised, **47 blocked - all of them by the daily
+breaker, all of them on 2026-12-13**, and not one alert blocked by the size
+limits.  The three size limits are insurance, not a brake: on this sample
+they never had to fire.
 
 The realized P/L of a day is booked on the **day of the alert**, not the day
 of the settlement: the journal has no close timestamp, and after a restart
@@ -294,10 +325,12 @@ It exits 1 while any P0 item is open - it is a gate, not a report.
 ## 5. What is not proven
 
 * the after-fee expectation of the setups (P0-3, sample too small),
-* whether a take profit would have been filled (P0-1, the depth capture exists
-  but is off, no bot runs it, and the sidecar is still empty),
-* the risk limits that a real account would need (P0-4, no authorized
-  values),
+* whether a take profit would have been filled (P0-1, the depth capture runs
+  on the Windows bot since 2026-12-17 11:40, but the sidecar only holds the
+  alerts of that run and the take profit is still booked from the target
+  price),
+* the risk limits outside the sample they were measured on (P0-4, the
+  values are in-sample and the bot does not trade anyway),
 * the settlement of the live Windows bot (27 alerts, no official
   reconciliation yet),
 * the behaviour of the fee models for a member account that is not a direct
