@@ -334,6 +334,13 @@ class Contract:
     rules: str = ""
     strike_minute: int = 0
     updated_ts: float = 0.0
+    # The official settlement of the contract (P2-1): the price Kalshi
+    # settled it against ("expiration_value"), the moment it settled
+    # ("settlement_ts", a few seconds after the close) and the result.
+    # They are empty while the market is still open.
+    expiration_value: Optional[float] = None
+    settlement_ts: float = 0.0
+    result: str = ""
 
     def minutes_left(self, now: Optional[float] = None) -> Optional[float]:
         now = now if now is not None else time.time()
@@ -436,6 +443,9 @@ def parse_contract(market: Dict[str, Any], series_ticker: Optional[str] = None) 
         rules=str(market.get("rules_primary") or market.get("rules") or ""),
         strike_minute=strike_minute,
         updated_ts=time.time(),
+        expiration_value=_to_float(market.get("expiration_value")),
+        settlement_ts=_parse_ts(market.get("settlement_ts")),
+        result=str(market.get("result") or ""),
     )
 
 

@@ -358,6 +358,28 @@ machine; without it the hostname is used.
 
 ---
 
+## 4b. The two P2 items
+
+Neither of the two P2 items is closed.  P2-1 was worked on on 2026-12-17; P2-2
+needs the secrets of the account, which are the user's to add.
+
+| item | state | what was done | what is missing |
+|---|---|---|---|
+| P2-1 the exchange rules of a 15-minute contract | **partly built** | the rules are written down in `k15m/settlement.py` (pure functions, no network): the official reference price (crypto: the CF Benchmarks RTI = the mean of the sixty one-second prices of the last minute; metals: the close of the one-minute Pyth metal index candle), the close guard (`settlement.min_minutes_left`), the warning that an exit order close to the expiry can be rejected (`MARKET_INACTIVE`), the delay of the settlement (measured on 2026-12-17: close + 7 s) and the alignment of `alert_window_s` (900 s) with the contract quarters.  The optional booking of Kalshi's own result (`settlement.use_official_result`) waits for the finalized market instead of the bot's reading - **off by default**. | the raw RTI needs a licensed, authenticated feed (the official websocket) and the official metal index needs the `pyth-indices` entitlement - neither is reachable from this machine, so the basis gap of 0.36 % - 1.70 % cannot be removed here.  The switch is off, so the journal is still booked from the bot's own reading: **P0-2 stays open**, and the 100 % official reconciliation of the baseline (86 alerts) and of 2026-12-16 (51 alerts) is still missing |
+| P2-2 keys and dependencies | open | the secrets are not in the repository (`.env` and `logs/` are gitignored) and they were never printed.  The client refuses every trading endpoint on purpose (`_assert_read_only`). | the scope of the API key, the stability of the proxy chain and the question of a separate demo key are the user's to answer - the key was never requested from him.  The websocket still runs without the key (`require_auth: false`), so the bot polls over REST |
+
+Two honest notes about P2-1, so that nothing is over-claimed:
+
+* the close guard with the shipped value of 2 minutes **cuts nothing today**:
+  the dip setup already requires 4 minutes left.  A test freezes this down, so
+  the number cannot quietly become a claim that a filter is at work;
+* the official settlement of a live alert is a *mechanism*, not a proof: it
+  books what Kalshi decided, but the basis gap of the *price source* stays
+  where it is, and nothing about it is verified against the 137 alerts of the
+  two samples that exist.
+
+---
+
 ## 5. What is not proven
 
 * the after-fee expectation of the setups (P0-3, sample too small),
@@ -372,7 +394,11 @@ machine; without it the hostname is used.
 * the behaviour of the fee models for a member account that is not a direct
   member and not FCM cleared (the fee schedule covers the general case and
   the listed non-standard series; a different clearing arrangement has to be
-  checked against the fee schedule of the account itself).
+  checked against the fee schedule of the account itself),
+* the settlement basis of the live alerts (P2-1: the bot can read what Kalshi
+  settled a contract against, but the official reference feed itself - the CF
+  Benchmarks RTI and the Pyth metal index - is not readable from this machine,
+  so the basis gap of 0.36 % - 1.70 % is still there).
 
 ---
 

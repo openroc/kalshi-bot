@@ -42,6 +42,13 @@ from .logbook import OFFICIAL_RESULT_NOTE, OFFICIAL_SETTLEMENT_MARKER, Logbook
 from .node import node_tag
 from .reclaim import alert_fields, official_outcome, ticker_close_time, unsettled_rows
 from .risk import RiskBook, RiskLimits
+from .settlement import (
+    close_guard_reason,
+    exit_rejection_warning,
+    reference_note,
+    rule_for_asset,
+    window_problem,
+)
 from .settings_store import SETTING_ALIASES
 from .setups import EVALUATORS, MAX_PAYOUT_CENTS, Candidate, OddsHistory, SetupContext
 
@@ -234,6 +241,10 @@ class Engine:
         # it a number, so this changes nothing until it is asked to.
         self._risk = RiskBook(RiskLimits.from_config(config.get("risk", {}) or {}))
         self._seed_risk_state()
+        # The alert quota and the contract window have to be the same
+        # length, otherwise the quota does not line up with the contract
+        # quarters (P2-1).
+        self._check_window_alignment()
         # Health messages are rate limited so a dead feed does not spam us.
         self._health_state: Dict[str, str] = {}
         self._health_last: Dict[str, float] = {}
@@ -544,6 +555,60 @@ class Engine:
         self._risk.seed_from_rows(rows)
 
     # =================================================================
+    # the exchange rules of a 15-minute contract (P2-1)
+    # =================================================================
+    def _settlement_cfg(self) -> Dict[str, Any]:
+        return self.config.get("settlement", {}) or {}
+
+    def _min_minutes_left(self) -> float:
+        """
+        How close to the close a new entry may still be advised.
+
+        Kalshi stops accepting orders at the close and rejects an order
+        that is placed in the last minutes before it (MARKET_INACTIVE), so
+        an entry in the last minute or two of a window is asymmetric: the
+        fill risk and the settlement risk do not match.  0 = no guard.
+        """
+        return float(self._settlement_cfg().get("min_minutes_left", 0) or 0)
+
+    def _close_guard_reason(self, minutes_left: Optional[float]) -> Optional[str]:
+        """Why this contract must not produce a new alert right now."""
+        return close_guard_reason(minutes_left, self._min_minutes_left())
+
+    def _use_official_result(self) -> bool:
+        """
+        Book the official Kalshi settlement of a contract instead of the
+        bot's own reading of the price at the close.
+
+        Off by default: the outcome of a live alert is booked from the price
+        the bot read itself, and the official result is a sidecar
+        (see README "The settlement basis").  Switching it on makes the
+        journal wait for Kalshi to finalize the market (a few seconds after
+        the close) and book *its* verdict - the same basis the exchange
+        uses.
+        """
+        return bool(self._settlement_cfg().get("use_official_result", False))
+
+    def _official_grace_s(self) -> float:
+        """How long the bot waits for Kalshi to finalize a closed contract."""
+        return float(self._settlement_cfg().get("official_grace_s", 120) or 120)
+
+    def _check_window_alignment(self) -> None:
+        """
+        The per-window alert quota must line up with the contract window.
+
+        The buckets are aligned to the epoch, so they only start at :00,
+        :15, :30 and :45 - the quarters of the Kalshi 15-minute contracts -
+        while the window is 900 s long.
+        """
+        problem = window_problem(self._window_seconds())
+        if problem:
+            log.warning(
+                "the alert window does not match the Kalshi contract window: %s",
+                problem,
+            )
+
+    # =================================================================
     # the per-contract guards (one setup per contract, exposure cap)
     # =================================================================
     def _one_setup_per_contract(self) -> bool:
@@ -756,19 +821,35 @@ class Engine:
         if bid is None or bid > threshold:
             return
         alert.stop_warned = True
-        await self._send(self.format_stop_advisory(alert, bid, threshold))
+        await self._send(self.format_stop_advisory(alert, bid, threshold, now))
 
-    def format_stop_advisory(self, alert: ActiveAlert, bid: int, threshold: int) -> str:
+    def format_stop_advisory(
+        self,
+        alert: ActiveAlert,
+        bid: int,
+        threshold: int,
+        now: Optional[float] = None,
+    ) -> str:
         label = self.asset_label(alert.asset)
         setup_label = SETUP_LABELS.get(alert.setup, alert.setup)
         loss = alert.entry_ask - bid
-        return (
+        body = (
             f"<b>[{label}]</b> ⚠️ EXIT ADVISORY - {setup_label}\n"
             f"Ticker: <code>{alert.ticker}</code>\n"
             f"Buy {alert.direction} at {alert.entry_ask}¢ is worth {bid}¢ now "
             f"(-{loss}¢, stop level {threshold}¢)\n"
             f"Consider closing the position - the bot does not trade."
         )
+        # Close to the expiry an exit order can be rejected (P2-1): the
+        # book closes at the close, so the advice would be a promise the
+        # exchange cannot keep.
+        minutes_left = None
+        if now is not None and alert.close_time:
+            minutes_left = max(0.0, (alert.close_time - now) / 60.0)
+        warning = exit_rejection_warning(minutes_left, self._min_minutes_left())
+        if warning:
+            body += f"\n⚠️ {html.escape(warning)}"
+        return body
 
     # =================================================================
     # cooldown
@@ -1123,6 +1204,16 @@ class Engine:
 
             if not self.in_trading_hours(asset, now):
                 self._watch_notes[asset] = "outside trading hours"
+                continue
+
+            # ---- exchange guard: no new entry close to the close ------
+            # Kalshi stops accepting orders at the close and rejects an
+            # order that is placed in the last minutes before it
+            # (MARKET_INACTIVE).  An entry that close to the expiry is
+            # asymmetric, so the bot does not advise one (P2-1).
+            guard = self._close_guard_reason(contract.minutes_left(now))
+            if guard:
+                self._watch_notes[asset] = guard
                 continue
 
             # ---- liquidity gate --------------------------------------
@@ -1723,6 +1814,8 @@ class Engine:
                 # back to its own reading, and it says so in the notes).
                 official = None
                 official_pending = False
+                official_note = ""
+                fallback_note = ""
                 if alert.claimed and self.kalshi_client is not None:
                     market = await self._market(alert.ticker, now)
                     if market:
@@ -1739,6 +1832,36 @@ class Engine:
                                 "Kalshi has not finalized %s after %.0f min - settling it "
                                 "with the bot's own price",
                                 alert.ticker, waited / 60.0,
+                            )
+                elif self.kalshi_client is not None and self._use_official_result():
+                    # A live alert can be booked from Kalshi's own result as
+                    # well (P2-1): the exchange settles the contract against
+                    # its official reference price and finalizes the market
+                    # within seconds of the close (measured: close + 7 s).
+                    # Until it is finalized the alert stays open - the row
+                    # is written when the answer arrives.
+                    market = await self._market(alert.ticker, now, ttl=5.0)
+                    if market:
+                        status = str(market.get("status", "") or "").lower()
+                        result = str(market.get("result", "") or "").lower()
+                        if status == "finalized" and result in ("yes", "no"):
+                            official = official_outcome(result, alert.direction, alert.entry_ask)
+                            official_note = reference_note(
+                                market, rule_for_asset(alert.asset)
+                            )
+                    if official is None:
+                        waited = now - alert.close_time
+                        if waited < self._official_grace_s():
+                            official_pending = True
+                        else:
+                            log.warning(
+                                "Kalshi has not finalized %s after %.0f s - settling it "
+                                "with the bot's own price",
+                                alert.ticker, waited,
+                            )
+                            fallback_note = (
+                                "settled with the bot's own price - Kalshi had not "
+                                "finalized the market in time"
                             )
                 if official_pending:
                     # Not finalized yet: keep the alert open and try again.
@@ -1780,12 +1903,22 @@ class Engine:
                             "pnl_cents": pnl,
                         }
                         if official is not None:
-                            # The official result is booked; the price the bot
-                            # read itself stays out of the settlement_price
-                            # column so the two never get mixed up.
+                            # The official result is booked.  The price the
+                            # bot read itself does not decide the outcome
+                            # here, so the two never get mixed up: it stays
+                            # in its own column (a live alert) or out of it
+                            # (a claimed alert, as before).
                             note = OFFICIAL_RESULT_NOTE
+                            if official_note:
+                                note = f"{note} - {official_note}"
                             notes = str(alert.notes or "").strip()
                             updates["notes"] = f"{notes}; {note}" if notes else note
+                            if not alert.claimed and settlement_price is not None:
+                                # A live alert also knows the price the bot
+                                # read itself.  It stays in its own column,
+                                # so the gap to the official reference
+                                # remains measurable (P0-2).
+                                updates["settlement_price"] = settlement_price
                         else:
                             updates["settlement_price"] = settlement_price
                             if alert.claimed:
@@ -1795,6 +1928,11 @@ class Engine:
                                 )
                                 notes = str(alert.notes or "").strip()
                                 updates["notes"] = f"{notes}; {note}" if notes else note
+                            elif fallback_note:
+                                notes = str(alert.notes or "").strip()
+                                updates["notes"] = (
+                                    f"{notes}; {fallback_note}" if notes else fallback_note
+                                )
                         self.logbook.update_alert(
                             {
                                 "ticker": alert.ticker,

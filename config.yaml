@@ -136,6 +136,33 @@ risk:
   min_contract_volume: 0
 
 # ---------------------------------------------------------------------
+# The exchange rules of a 15-minute contract (P2-1).
+# Kalshi settles the contract against its OWN reference price (crypto:
+# the CF Benchmarks RTI - the mean of the sixty one-second prices of the
+# last minute; metals: the close of the one-minute Pyth metal index
+# candle), stops accepting orders at the close and finalizes the market
+# within seconds of it (measured on 2026-12-17: close + 7 s).
+# ---------------------------------------------------------------------
+settlement:
+  # No new alert is advised with less than this many minutes left on the
+  # contract: the book closes at the expiry, and an order that is placed
+  # in the last minutes can be rejected (MARKET_INACTIVE).  0 = no guard.
+  # Today this cuts nothing - the dip setup already needs 4 minutes left
+  # - it is the exchange-level guard for a setup that is loosened later.
+  min_minutes_left: 2
+  # Book the official Kalshi result instead of the bot's own reading of
+  # the price at the close.  Off by default: the journal of a live alert
+  # is booked from the price the bot read itself, and the official
+  # settlement is a sidecar (see README "The settlement basis").  With it
+  # on, the bot waits for Kalshi to finalize the market and books its
+  # verdict - the same basis the exchange settles on.
+  use_official_result: false
+  # How long the bot waits for that finalization before it falls back to
+  # its own price (and says so in the notes).  Kalshi finalizes within
+  # seconds; 120 s is only a safety net.
+  official_grace_s: 120
+
+# ---------------------------------------------------------------------
 # The depth of the book around every entry and every take profit (P0-1).
 # It is written to its own file and never touches the journal, and it
 # never delays an alert: the capture runs in the background after the

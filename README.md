@@ -974,6 +974,9 @@ default).
 | `depth.csv` | Where the depth samples go (default `logs/depth.csv`). |
 | `logging.record_max_mb` | The raw recording is rotated when it grows past this size (default **64** MB, see 7.11). `0` = never rotate. |
 | `logging.record_backups` | How many rotated segments are kept next to the live recording file (default **3**). The oldest one is deleted. |
+| `settlement.min_minutes_left` | No new alert is advised with less than this many minutes left on the contract - Kalshi rejects orders that are placed close to the close (`MARKET_INACTIVE`). `0` = no guard. **`2` in the shipped config, and it cuts nothing today** (the dip setup already needs 4 minutes); see 7.12. |
+| `settlement.use_official_result` | Book Kalshi's own result of a closed contract instead of the bot's own reading of the price at the close. **Off by default** - with it on, the bot waits for the finalization of the market and books its verdict (see 7.12). |
+| `settlement.official_grace_s` | How long the bot waits for Kalshi to finalize a closed contract before it settles the alert from its own price and says so in the notes (default `120` s). |
 | `node.id` | The name of this machine in the alerts and in the notes of the journal (see 7.11). **Do not write it into the shared `config.yaml`** - both machines read the same file and would then have the same name. Use the environment variable `K15M_NODE_ID` instead. |
 | `node.alert_enabled` | `false` lets this machine record and measure but send no Telegram alert - the way to stop the second box from doubling every signal (see 7.11). `true` (the default) sends everything. |
 
@@ -1663,6 +1666,69 @@ To stop the second box from doubling every signal, set
 recording and measuring, but sends no alert.  The limits of 7.10 count per
 machine, so the two boxes may together advise more than one machine would.
 
+### 7.12 The rules of the exchange (P2-1)
+
+Kalshi does not settle a 15-minute contract against the price the bot happens
+to see.  Three rules of the exchange decide how such a contract ends, and they
+are written down now in `k15m/settlement.py` - pure functions, no network:
+
+1. **The official reference price.**  The crypto series settle against the
+   *CF Benchmarks RTI*: the simple average of the sixty one-second prices of
+   the last minute before the close, rounded to two decimals.  The metal
+   series settle against the close of the one-minute *Pyth metal index*
+   candlestick at the open of the window (`Metal.Index.1OZGOLD/USD` for gold,
+   `Metal.Index.SILVER/USD` for silver).
+2. **The book closes at the close.**  Orders are not accepted any more, and an
+   order that is placed in the last minutes before the close can be rejected
+   with `MARKET_INACTIVE`.
+3. **The settlement takes seconds, not minutes.**  Measured on the
+   2026-12-17 contracts: `settlement_ts = close + 7 s`.
+   `expected_expiration_time = close + 5 min` is only the deadline Kalshi
+   gives itself, not the rule.
+
+What the bot does with them:
+
+* **The close guard** (`settlement.min_minutes_left`, `2` in the shipped
+  config): no new alert is advised with less than that many minutes left on
+  the contract, because an entry that close to the expiry is asymmetric - the
+  fill risk and the settlement risk do not match.  The reason lands in the
+  watch note of the asset, so *"why did it not alert?"* shows
+  `MARKET_INACTIVE`.
+  **Honest note: with the shipped config this guard cuts nothing today** - the
+  dip setup already needs 4 minutes left, and a test freezes that fact down.
+  It is the exchange-level guard for a setup that is loosened later, not a
+  filter that is already at work.
+* **The exit reminder** now says when the exit cannot be promised: close to
+  the expiry the same `MARKET_INACTIVE` rule can reject the closing order, so
+  the advisory says that holding to expiry is the safer choice.
+* **The window alignment.**  `risk.alert_window_s` (900 s) has to be the
+  length of a contract window, otherwise the per-window alert quota does not
+  line up with the contract quarters (`:00 / :15 / :30 / :45`).  The bot
+  warns at startup when it does not; it does not change the behaviour.
+* **The official settlement - off by default**
+  (`settlement.use_official_result`): with the switch on, a live alert waits
+  for Kalshi to finalize the market and books *Kalshi's* verdict instead of
+  the bot's own reading of the price at the close.  Until the market is
+  finalized the alert stays open and no row is written; after
+  `settlement.official_grace_s` (120 s) the bot falls back to its own price and
+  says so in the notes.  The official price travels into the notes column as
+  `official reference 45055.84 (CF Benchmarks RTI)` - the journal keeps its 21
+  columns.
+
+What this does **not** close:
+
+* the raw CF Benchmarks RTI needs a licensed, authenticated feed - the bot
+  cannot read the sixty one-second prices itself.  What it can read is
+  Kalshi's own `expiration_value`, the price the contract was settled
+  against, which is published with the finalized market;
+* the official metal index needs the paid `pyth-indices` entitlement.  The bot
+  watches the spot feeds (`Metal.XAU/USD` / `Metal.XAG/USD`); the basis gap of
+  0.36 % - 1.70 % against the official index cannot be removed from this side;
+* the switch is **off** in the shipped config, so the journal is still booked
+  from the bot's own reading.  **P0-2 is not closed by this** - the
+  reconciliation of the baseline (86 alerts) and of 2026-12-16 (51 alerts)
+  against the official settlement is still missing.
+
 ---
 
 ## 8. Run it 24/7 on a VPS
@@ -1833,6 +1899,7 @@ k15m/
   reclaim.py        re-adopts the alerts a restart left open in the journal
   depth.py          the order book depth sidecar (the fill behind a price)
   node.py           the identity of this machine (P1-6) and the mute switch
+  settlement.py     the exchange rules of a 15-minute contract (P2-1): official reference price, close guard, settlement delay
   bootstrap.py      environment bootstrap (SSL_CERT_FILE before aiohttp)
   main.py           CLI (live / paper / replay / demo / probe)
 scripts/
@@ -1889,4 +1956,8 @@ The short version:
   by size, and every alert says which machine it came from - the rest waits
   for a sample that is big enough, for the Telegram token and for the
   official settlement of the live alerts (see 7.11 and
-  [docs/live-trading-plan.md](docs/live-trading-plan.md)).
+  [docs/live-trading-plan.md](docs/live-trading-plan.md));
+* the two P2 items are **not closed** either: the exchange rules of the
+  15-minute contract are now written down and guarded against a close
+  (see 7.12), but the official reference feed itself is not reachable from
+  this machine, and the keys of the account are still the user's to add.

@@ -353,7 +353,11 @@ def evaluate(
             ),
             caveat=(
                 "the reconciliation is a sidecar: the journal itself is still "
-                "filled from the bot's reading."
+                "filled from the bot's reading.  The booking of Kalshi's own "
+                "result exists (settlement.use_official_result) but is off, "
+                "and it does not move the price source: the official "
+                "reference feed (CF Benchmarks RTI, Pyth metal index) is not "
+                "readable from this machine."
             ),
         ),
         P0Item(
