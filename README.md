@@ -983,6 +983,7 @@ default).
 | `official.transports` | The transport **per asset**: `cf_ws` (the CF Benchmarks websocket), `cf_rest` (the CF Benchmarks REST passthrough, 50 read tokens per request) or `pyth_ws` (the Pyth websocket). One global switch could only ever serve one of the two families - the crypto series live in the CF feed, the metal series in the Pyth feed. A series the bot does not know gets no transport. |
 | `official.cf_index_ids` / `official.pyth_underlyings` | Override the index ids of the CF Benchmarks feed (`BRTI` for BTC) or the underlying tickers of the Pyth feed (`Metal.Index.1OZGOLD/USD` for gold). Without an override the shipped values are used. |
 | `official.rest_cache_s` | How long a REST passthrough reading is cached (default **900** s = one contract window). Every request costs 50 read tokens, so it is read once per window and not per alert. |
+| `official.max_age_s` | How old a reading may be before it says nothing about the contract that is running now (default **900** s = one contract window). A settlement basis of an *earlier* quarter is never used as the basis of the current one. |
 
 ### Adding another 15-minute series (SPX, WTI, copper, …)
 
@@ -1782,7 +1783,12 @@ What the bot does with a reading (`k15m/official.py`, `official.enabled`):
   so the journal keeps its 21 columns and the digits of the source are not
   rounded on the way;
 * it decides **nothing**: no outcome, no P/L, no alert.  The verdict stays the
-  one of Kalshi.
+  one of Kalshi.  The note is written even when the bot books its own reading
+  of the price - that is where the gap between the two becomes visible;
+* a reading only counts while it is **current**: the settlement basis of the
+  quarter that is over is never used as the basis of the current one, and an
+  observation older than `official.max_age_s` (900 s) says nothing about the
+  contract that is running now.  A stale number is worse than no number.
 
 The REST passthrough does not document the shape of its payload, so the
 parser recognizes the few known shapes and gives up on anything else: an

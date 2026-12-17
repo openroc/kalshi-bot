@@ -221,6 +221,10 @@ official:
   # How long a reading of the REST passthrough is reused.  Every request
   # costs 50 read tokens, so it is read once per contract at most.
   rest_cache_s: 900
+  # How old a reading may be before it says nothing about the price of
+  # the contract that is running now.  A settlement basis of an earlier
+  # quarter is never used as the basis of the current one.
+  max_age_s: 900
 
 # ---------------------------------------------------------------------
 # The depth of the book around every entry and every take profit (P0-1).

@@ -64,7 +64,10 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from .kalshi import CF_VALUES_PATH
-from .settlement import rule_for_asset
+from .settlement import CONTRACT_WINDOW_S, rule_for_asset
+
+#: How much a clock may differ before a reading is dropped as impossible.
+_CLOCK_SKEW_S = 60.0
 
 log = logging.getLogger("k15m.official")
 
@@ -117,6 +120,7 @@ class OfficialReading:
     ts: float
     kind: str                    # KIND_BASIS or KIND_OBSERVATION
     window_size: Optional[int] = None
+    window_end: Optional[float] = None   # the close the basis belongs to
 
     def note_text(self) -> str:
         """
@@ -190,6 +194,20 @@ def _avg_block(block: Any) -> Tuple[str, Optional[float], Optional[int]]:
     return text, value, window_size
 
 
+def _window_end(block: Any) -> Optional[float]:
+    """
+    The close a settlement basis belongs to (unix seconds).
+
+    The CF message carries the end of the window the average was taken
+    over - that is the quarter-hour close the basis settles.  A basis
+    without it cannot be told apart from the basis of an earlier quarter,
+    so it is not used as one.
+    """
+    if not isinstance(block, Mapping):
+        return None
+    return _ms(block.get("window_end_ts_exclusive"))
+
+
 def parse_cf_value(msg: Any) -> Optional[OfficialReading]:
     """
     One ``cfbenchmarks_value`` message (the ``msg`` object of it).
@@ -220,6 +238,7 @@ def parse_cf_value(msg: Any) -> Optional[OfficialReading]:
             ts=_ms(msg.get("received_at")) or time.time(),
             kind=KIND_BASIS,
             window_size=basis_size,
+            window_end=_window_end(msg.get("last_60s_windowed_average_15min")),
         )
     text, value, size = _avg_block(msg.get("avg_60s_data"))
     if not text:
@@ -276,6 +295,9 @@ def parse_cf_rest(payload: Any, index_id: str) -> Optional[OfficialReading]:
     * ``{"data": {"payload": {"value": ...}}}``
     * ``{"data": {"values": [{"value": ...}, ...]}}``
     * the same without the ``data`` wrapper
+
+    The number itself may be called ``value``, ``price`` or ``indexValue``
+    - Kalshi does not document the field names either.
 
     Anything else returns ``None``: an unknown document is not searched
     for a number that looks plausible - a wrong reference is worse than
@@ -361,6 +383,9 @@ class OfficialReferenceClient:
         self.enabled = bool(self.cfg.get("enabled", False))
         self.assets = list(assets or [])
         self.rest_cache_s = float(self.cfg.get("rest_cache_s", 900) or 900)
+        # How old an observation may be before it says nothing about the
+        # price of the contract that is running now.
+        self.max_age_s = float(self.cfg.get("max_age_s", CONTRACT_WINDOW_S) or CONTRACT_WINDOW_S)
         self.ws_url = str(
             self.cfg.get("ws_url")
             or getattr(kalshi_client, "ws_url", None)
@@ -523,10 +548,39 @@ class OfficialReferenceClient:
         if transport == CF_REST:
             return await self._fetch_cf_rest(name)
         if transport == CF_WS:
-            return self._basis.get(name) or self._readings.get(name)
+            basis = self._basis.get(name)
+            if basis is not None and self._basis_is_current(basis):
+                return basis
+            reading = self._readings.get(name)
+            return reading if self._observation_is_fresh(reading) else None
         if transport == PYTH_WS:
-            return self._readings.get(name)
+            reading = self._readings.get(name)
+            return reading if self._observation_is_fresh(reading) else None
         return None
+
+    def _basis_is_current(self, reading: OfficialReading) -> bool:
+        """
+        Is this settlement basis still the one of the current quarter?
+
+        The CF channel publishes the average over the last minute before
+        every close.  The one of the quarter that is over must not be
+        written into the journal as the basis of the next one, so a basis
+        is only used while its window belongs to the contract window that
+        is running (or to the one that just closed).
+        """
+        if reading.window_end is None:
+            # A basis without a window cannot be placed in time - it is
+            # not used as a basis.
+            return False
+        age = self.clock() - reading.window_end
+        return -_CLOCK_SKEW_S <= age <= CONTRACT_WINDOW_S
+
+    def _observation_is_fresh(self, reading: Optional[OfficialReading]) -> bool:
+        """An observation older than a contract window says nothing about now."""
+        if reading is None:
+            return False
+        age = self.clock() - reading.ts
+        return -_CLOCK_SKEW_S <= age <= self.max_age_s
 
     async def _fetch_cf_rest(self, asset: str) -> Optional[OfficialReading]:
         """One signed read of the CF Benchmarks REST passthrough."""
@@ -715,6 +769,7 @@ class OfficialReferenceClient:
                 ts=reading.ts,
                 kind=reading.kind,
                 window_size=reading.window_size,
+                window_end=reading.window_end,
             )
             self._readings[asset] = stored
             if stored.kind == KIND_BASIS:

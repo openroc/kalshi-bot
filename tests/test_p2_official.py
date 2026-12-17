@@ -25,6 +25,7 @@ month, the first seven days free).
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 from conftest import series_from
@@ -240,6 +241,62 @@ def test_a_disabled_client_makes_no_call():
 def test_the_shipped_configuration_keeps_the_official_sources_off(config):
     """The default of config.yaml: the bot reads no official source."""
     assert config.get("official.enabled", False) is False
+
+
+# --------------------------------------------------- the freshness of a basis
+#: The close the CF message of the test belongs to (unix seconds).
+CF_WINDOW_END = 1797484800.0
+
+
+def _cf_client(now: float) -> OfficialReferenceClient:
+    """A client for the CF websocket that sees one message."""
+    client = OfficialReferenceClient(
+        {"enabled": True, "transports": {"btc": CF_WS}},
+        assets=["btc"],
+        clock=lambda: now,
+    )
+    client._handle(json.dumps(CF_MESSAGE), CF_WS)
+    return client
+
+
+def test_the_basis_of_the_running_quarter_is_used():
+    """
+    The average over the last minute before the close is the basis of the
+    contract that is being settled - seconds after the close it is still
+    the right one.
+    """
+    client = _cf_client(CF_WINDOW_END + 30.0)
+    reading = asyncio.run(client.reading_for("btc"))
+    assert reading is not None
+    assert reading.kind == KIND_BASIS
+    assert reading.value_text == "45055.84000000"
+
+
+def test_the_basis_of_an_earlier_quarter_is_not_used():
+    """
+    The channel publishes a basis for every close.  The one of the quarter
+    that is over must not be written into the journal as the basis of the
+    next one - a stale number is worse than no number.
+    """
+    client = _cf_client(CF_WINDOW_END + 1000.0)
+    assert asyncio.run(client.reading_for("btc")) is None
+
+
+def test_a_fresh_observation_is_used_when_the_basis_is_too_old():
+    """
+    When the basis of the last quarter is too old, the newest observation
+    of the source is used - it is labelled as an observation, not as the
+    settlement basis.
+    """
+    client = _cf_client(CF_WINDOW_END + 1000.0)
+    message = json.loads(json.dumps(CF_MESSAGE))
+    message["msg"].pop("last_60s_windowed_average_15min")
+    message["msg"]["received_at"] = int((CF_WINDOW_END + 1000.0) * 1000)
+    client._handle(json.dumps(message), CF_WS)
+    reading = asyncio.run(client.reading_for("btc"))
+    assert reading is not None
+    assert reading.kind == KIND_OBSERVATION
+    assert reading.value_text == "45055.91234567"
 
 
 # ---------------------------------------------------------- the client on
@@ -460,6 +517,38 @@ def test_the_reading_travels_into_the_notes(config, tmp_path, monkeypatch):
     assert "official source observation 2651.50000000" in rows[0]["notes"]
     assert "Pyth Metal.Index.1OZGOLD/USD" in rows[0]["notes"]
     # The journal keeps its columns.
+    assert len(rows[0]) == 21
+
+
+def test_the_reading_is_written_even_without_the_official_result(config, tmp_path, monkeypatch):
+    """
+    The reading is a measurement of the source, not a verdict - so it is
+    written into the notes even when the bot books its own reading of the
+    price (settlement.use_official_result off, the shipped default).
+    """
+    _evaluators(monkeypatch)
+    config.raw["settlement"]["use_official_result"] = False
+    reading = OfficialReading(
+        asset="gold",
+        source="Pyth Metal.Index.1OZGOLD/USD",
+        key="Metal.Index.1OZGOLD/USD",
+        value_text="2651.50000000",
+        value=2651.5,
+        ts=1900.0,
+        kind=KIND_OBSERVATION,
+    )
+    official = FakeOfficial(reading)
+    engine = _engine(config, tmp_path, now=1500.0, close_time=1900.0,
+                     market=FINALIZED_MARKET, official=official)
+    asyncio.run(engine.tick(1500.0))
+    asyncio.run(engine.check_open_alerts(1901.0))
+    rows = read_rows(engine.logbook.path)
+    # The outcome is still the one of the bot's own reading - and the bot
+    # read a price below its target, while Kalshi settled the contract the
+    # other way round.  That gap is exactly what the note is there for.
+    assert rows[0]["outcome"] == "loss"
+    assert rows[0]["pnl_cents"] == "-10.0"
+    assert "official source observation 2651.50000000" in rows[0]["notes"]
     assert len(rows[0]) == 21
 
 
