@@ -38,6 +38,7 @@ from .indicators import PriceSeries, correlation, trend_from_bars
 from .kalshi import Contract, parse_contract
 from .logbook import OFFICIAL_RESULT_NOTE, OFFICIAL_SETTLEMENT_MARKER, Logbook
 from .reclaim import alert_fields, official_outcome, ticker_close_time, unsettled_rows
+from .risk import RiskBook, RiskLimits
 from .settings_store import SETTING_ALIASES
 from .setups import EVALUATORS, MAX_PAYOUT_CENTS, Candidate, OddsHistory, SetupContext
 
@@ -95,6 +96,22 @@ def _hhmm(text: str) -> int:
         return int(hours) * 60 + int(minutes)
     except Exception:  # noqa: BLE001
         return 0
+
+
+def _alert_ts_of(row: Dict[str, str]) -> Optional[float]:
+    """
+    When the alert of a journal row fired.
+
+    The realized P/L of an alert belongs to the day the alert fired: the
+    journal does not record when a position was closed, so the day of the
+    alert is the only day that survives a restart.
+    """
+    from .report import parse_ts
+
+    ts = parse_ts(row.get("alert_ts"))
+    if ts is None:
+        ts = parse_ts(row.get("alert_ts_iso"))
+    return ts
 
 
 @dataclass
@@ -188,6 +205,10 @@ class Engine:
         # must not hand out a fresh allowance.
         self._window_alerts: Dict[int, int] = {}       # window bucket -> count
         self._seed_window_counter()
+        # The risk layer (P0-4).  Every limit is off until config.yaml gives
+        # it a number, so this changes nothing until it is asked to.
+        self._risk = RiskBook(RiskLimits.from_config(config.get("risk", {}) or {}))
+        self._seed_risk_state()
         # Health messages are rate limited so a dead feed does not spam us.
         self._health_state: Dict[str, str] = {}
         self._health_last: Dict[str, float] = {}
@@ -448,6 +469,29 @@ class Engine:
             self._window_alerts[self._window_bucket(now)] = count
             log.info("window alert counter seeded from the journal: %d alert(s) so far", count)
 
+    def _seed_risk_state(self) -> None:
+        """
+        Seed the risk state from the journal.
+
+        The realized P/L of the day has to survive a restart: a daily loss
+        limit that can be reset by restarting the bot is not a limit.  The
+        same is true for the alerts of the day and for the positions that are
+        still open - they are all read back from the journal, so the book is
+        the same after a restart as it was before it.
+        """
+        if self.logbook is None:
+            return
+        try:
+            from .report import read_rows
+
+            rows = read_rows(self.logbook.path)
+        except Exception:  # noqa: BLE001 - a broken journal must not stop the bot
+            log.warning("could not seed the risk state", exc_info=True)
+            return
+        if not rows:
+            return
+        self._risk.seed_from_rows(rows)
+
     # =================================================================
     # the per-contract guards (one setup per contract, exposure cap)
     # =================================================================
@@ -500,6 +544,13 @@ class Engine:
         return sum(
             a.entry_ask for a in self._active.values()
             if a.asset == asset and self._still_open(a)
+        )
+
+    def _total_open_exposure_cents(self) -> int:
+        """The open exposure over all assets, in cents."""
+        return sum(
+            a.entry_ask for a in self._active.values()
+            if self._still_open(a)
         )
 
     # =================================================================
@@ -1018,7 +1069,11 @@ class Engine:
                     reasons[setup] = f"news pause: {news_reason or 'high-impact event nearby'}"
                     continue
 
-                await self._fire(asset, setup, candidate, contract, now, results, news_reason)
+                blocked_reason = await self._fire(
+                    asset, setup, candidate, contract, now, results, news_reason)
+                if blocked_reason:
+                    reasons[setup] = f"blocked by risk limit: {blocked_reason}"
+                    continue
                 reasons[setup] = "FIRED"
                 fired.append(candidate)
 
@@ -1091,8 +1146,36 @@ class Engine:
         now: float,
         filter_results,
         news_reason: Optional[str],
-    ) -> None:
-        """Send the alert, journal it, and start watching it for TP/settlement."""
+    ) -> Optional[str]:
+        """
+        Send the alert, journal it, and start watching it for TP/settlement.
+
+        Returns ``None`` when the alert was advised and the reason why it was
+        not when a risk limit said no.  The limit is asked *before* the alert
+        is sent and before anything is written to the journal: an alert that
+        a live account would not be allowed to take must not reach the
+        trader either.
+        """
+        # ---- the risk layer (P0-4) ------------------------------------
+        # The stake of the alert: the entry price of the contracts it would
+        # open.  One contract per alert is the paper model of the bot.
+        stake = int(candidate.entry_ask) * max(1, self._risk.limits.contracts_per_alert)
+        decision = self._risk.decide(
+            asset,
+            stake,
+            now,
+            open_exposure=self._open_exposure_cents(asset),
+            total_exposure=self._total_open_exposure_cents(),
+        )
+        if not decision.allowed:
+            log.warning(
+                "[%s] %s: not advised - %s",
+                asset,
+                setup,
+                decision.reason,
+            )
+            return decision.reason
+
         # Safety net for any setup that would quote an unreachable target:
         # a binary pays at most 100c, so a take profit above that can never be
         # filled.  Hold to expiry instead of sending a dead instruction.
@@ -1165,6 +1248,12 @@ class Engine:
                     "notes": alert.notes,
                 }
             )
+
+        # The alert is on the book: it counts as an alert of the day.  The
+        # open position itself is owned by the engine (``self._active``) -
+        # the risk book is handed the exposure when it decides.
+        self._risk.note_alert(now)
+        return None
 
     # =================================================================
     # re-adopting the alerts of a previous process
@@ -1375,6 +1464,11 @@ class Engine:
                 "notes": notes,
             },
         )
+        # The claimed alert is closed: its P/L is booked (the journal row
+        # was open when the book was seeded).  The P/L belongs to the day the
+        # alert fired - that is the day the risk was taken, and it is the only
+        # day a restart can still know about.
+        self._risk.note_pnl(pnl, _alert_ts_of(row))
         log.info(
             "booked the official settlement of %s: %s (%.1fc)",
             row.get("ticker", ""), final, pnl,
@@ -1550,6 +1644,14 @@ class Engine:
                         continue
                 alert.settled = True
                 self._active.pop(key, None)
+                # The position is closed: its P/L is booked.  The stake was
+                # released with the position - the engine owns the open
+                # positions and hands the exposure to the risk layer.
+                if pnl is not None:
+                    # The P/L belongs to the day the alert fired: the journal
+                    # does not record when a position was closed, so the day of
+                    # the alert is the only day that survives a restart.
+                    self._risk.note_pnl(pnl, alert.alerted_ts)
                 # The copy of a settled claim is not needed any more - but
                 # only when no other open alert still watches the same
                 # ticker (two setups can fire on one contract).
