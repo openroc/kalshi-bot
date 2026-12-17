@@ -1,0 +1,274 @@
+# Taking this bot to real money
+
+This is the write-up of the risk review of 2026-12-16 and of what was done
+about it in the code.  It is deliberately explicit about what is **closed**
+and what is **not**: three of the five P0 items are still open, and two of
+them cannot be closed by code at all.
+
+Nothing in this document changes what the bot does.  The bot still only
+alerts.  Every new capability is default-off, and the review that produced
+this document was carried out on a bot that was running live on two machines.
+
+**Four of the five P0 items are still open** (P0-1, P0-2, P0-4, P0-5);
+`python -m k15m.readiness` says so and exits 1.
+
+---
+
+## 1. The headline numbers, and where they come from
+
+The P/L of this bot is only worth something if the *settlement* and the
+*fee* are the ones Kalshi will apply to a real account.  Both are now
+measured, and the numbers below are the fee-corrected result of Kalshi's own
+settlement, not of the bot's own reading.
+
+| sample | alerts | days | booked (gross) | official settlement | fee (direct) | net (direct) | ROI | fee (non-direct) | net (non-direct) | ROI |
+|---|---|---|---|---|---|---|---|---|---|---|
+| mac13 baseline | 86 | 2 entry days | +465c | **+165c** | 169.31c | **−4.31c** | −0.3% | 235.00c | **−70.00c** | −4.4% |
+| mac13 2026-12-16 (live) | 51 | 1 day | +287c | **+287c** | 108.65c | **+178.35c** | 18.3% | 148.00c | **+139.00c** | 14.3% |
+
+The two columns "booked" and "official settlement" are not the same thing:
+the bot books a win or a loss from the price it read at the close, while the
+reconciliation (`k15m/reconcile.py`) asks Kalshi what the contract actually
+settled at.  On the baseline the two differ on 3 of the 86 rows, which is
+where the 465c → 165c difference comes from.  On 2026-12-16 the two agree on
+all 51 rows.
+
+**Provenance of every number in the table.**  The "official settlement"
+column is the `corrected_pnl_cents` column of the reconciliation sidecar
+(`win-analysis/rec-baseline-tp.csv`, `win-analysis/rec-live-tp.csv`), joined
+to the journal for the exit-leg price (the sidecar has no
+`tp_target_cents`), and the fees are computed by `k15m/fees.py`.  The join is
+by `(alert_ts_iso, ticker, setup, side)`.  The script that reproduces the
+table is `win-analysis/check_official_fees.py` in the analysis workspace; it
+prints exactly the numbers above.
+
+**The sample is still too small.**  86 alerts over two entry days and 51
+alerts over one day are below the gate of this project (30 closed alerts
+*and* 3 trading days, see README 7.7).  The baseline row says: *after the
+official fee, this sample did not pay for itself.*  The 2026-12-16 row says
+the opposite.  Two samples of that size cannot be told apart - they are
+consistent with a strategy that is break-even after fees, and equally with
+one that is not.  Do not move a threshold on either of them.
+
+### The "2026-12-16, 51 alerts" rule
+
+The live sample is the rows of `win-analysis/mac13-live-20261217.csv` with
+`alert_ts_iso <= 2026-12-16T23:33:31` - 51 rows, 38 take profits and 13
+losses, cross-checked against `rec-live-tp.csv` (booked 287c, corrected 287c,
+0 rows in disagreement).  It is **not** the "from 2026-12-16 10:30" set, which
+books 208c.
+
+One boundary detail matters when the set is reproduced with
+`setup_stats`: the time window filter compares the *epoch* timestamp, and the
+last row of the set has an epoch of `1797435211.0558221` - a fraction of a
+second past the second that its ISO stamp shows.  A window of
+`--until=2026-12-16T23:33:31` therefore drops that row and the sample
+becomes 50 alerts / 87 legs; `--until=2026-12-16T23:33:32` reproduces the
+51 alerts / 89 legs and the 108.65c / 148.00c fees of the table above.
+
+---
+
+## 2. A correction: the whole-cent reading of the price table
+
+An earlier version of this review reported the fee of the baseline sample as
+225c and of the live sample as 144c.  **Both numbers were wrong.**  They came
+from reading the sparse official price table (pages 4 and 5 of the fee
+schedule) as if every price between the listed points were priced at the
+listed point above it.
+
+The correction rests on three independent legs:
+
+1. **The official formula.**  The fee schedule (page 2) gives
+   `fees = round up(M x 0.07 x C x P x (1-P))` for the taker fee, and the
+   rounding page defines "round up" as rounding the *fee + position cost* to a
+   centicent.  Evaluated on the real legs of the sample this gives
+   **235.00c** for the baseline and **148.00c** for the live sample - the
+   same numbers as the official price table, but for every price and not only
+   for the 42 listed ones.
+2. **The official price table itself.**  All 42 listed points (21 prices x
+   {1 contract, 100 contracts}) are reproduced point by point by
+   `k15m/fees.py` - see `tests/test_fees.py`.
+3. **A leg-level self-check.**  The misreading hits exactly the legs whose
+   price is not a listed point.  In the baseline, 10 legs were priced at
+   18-19c and read as 1c; that is the 10c difference (225c vs 235c).  In the
+   live sample, 4 legs are affected, which is the 4c difference
+   (144c vs 148c).  `win-analysis/check_band_delta.py` reproduces both.
+
+The headline numbers of section 1 therefore are: baseline **−70c**
+(non-direct) and **−4c** (direct), live sample **+139c** (non-direct) and
+**+178c** (direct).  The earlier 225c/144c figures must not be used.
+
+---
+
+## 3. The fee model (`k15m/fees.py`)
+
+The paper P/L of the journal is gross: one contract per alert, no fee, no
+slippage.  On a 14c entry with a 12c take profit the official fee of the two
+legs is about 2c - a sixth of the profit.  A strategy measured without the
+fee is a different strategy, so the fee is part of the measurement now.
+
+The model, in `Decimal` (a binary float cannot put a leg on the right side of
+a grid boundary):
+
+* the fee of a leg is `M x rate x C x P x (1-P)` with the taker rate 0.07 and
+  the maker rate 0.0175, and the multiplier `M` of the series - the `KX*15M`
+  series are not in the "Non-Standard Fees" table, so their maker multiplier
+  is 0 and a resting take profit exit is **free**;
+* the balance change is put on the user's grid - $0.0001 for a direct member,
+  $0.01 for a non-direct member (FCM cleared) - and the fee is what is left of
+  it: a **buy** costs `ceil_grid(cost + model_fee)`, a **sell** pays out
+  `floor_grid(revenue - model_fee)`;
+* a win or a loss has no exit leg: the contract is held to the expiry and
+  there is no settlement fee (fee schedule, page 3).
+
+The exit leg is a *sell* whether it is a taker (it lifts the offer) or a maker
+(it rests on the book); `side` and `role` are orthogonal arguments of
+`leg_fee_cents()`.
+
+Measured over the sample (143 and 89 legs), a naive float implementation
+overstates the total fee by 0.07c (rounding each leg up to the centicent) and
+by 4.69c (rounding each leg to a whole cent).  Small numbers - but the
+baseline sits at −4.31c, so a few cents decide whether a sample reads as
+break-even or as a loss.
+
+The measurement is available offline:
+
+```powershell
+# the plain report (unchanged, byte for byte)
+.\.venv\Scripts\python.exe scripts\setup_stats.py logs\alerts.csv
+
+# the same measurement with the official fee in it
+.\.venv\Scripts\python.exe scripts\setup_stats.py logs\alerts.csv --fees
+.\.venv\Scripts\python.exe scripts\setup_stats.py logs\alerts.csv --fees --fee-source observed
+```
+
+`--fees` appends a block at the *end* of the report; the plain report is
+unchanged, so the two machines and the older runs stay comparable.  The
+`observed` source prices the take profit exit at the ask the bot actually saw
+instead of the target price of the alert.
+
+---
+
+## 4. The five P0 items
+
+| # | P0 | Status | What exists | What is missing |
+|---|---|---|---|---|
+| P0-1 | The take profit is a *modelled* fill | **open** | `k15m/provenance.py` labels every row (`tp_target`, `tp_observed`, `settled`, `open`) and offers `verify_fill_against_depth()`; the journal's `notes` says so | the recorder writes no order book depth (`k15m/replay.py`), so *whether* a take profit would have been filled cannot be measured - only labelled |
+| P0-2 | The settlement came from a different source than the bot | **open (the mechanism is in, the journal is not)** | `k15m/reconcile.py` compares every row against Kalshi's own result, the sidecar carries the official P/L and the fees, and the engine / `k15m/reclaim.py` can book the official result into the journal (only `settlement_price`, `outcome`, `pnl_cents`, `notes`, with a backup before the write) | the live journals are still booked from the bot's own reading - the official settlement is a **sidecar**, not the journal - and the basis gap (0.16% median, 1.70% max) has not been measured on a sample that is big enough to act on |
+| P0-3 | The fee eats the positive expectation | **closed in code, not in the strategy** | the fee model, the fee-aware report, the fee columns of the sidecar | the baseline sample is **negative** after the fee (−4c direct, −70c non-direct); the strategy's after-fee expectation is still unproven |
+| P0-4 | No money and risk control | **open** | `k15m/risk.py`: per-trade cap, per-asset and total open exposure, daily loss circuit breaker, daily alert cap - all default-off, all enforced *before* the alert is sent and before the journal row is written, and replayable over the journal | **no values are authorized**: `config.yaml` still has `max_open_exposure_cents: 0` (off) and no `max_trade_cents`, `max_total_exposure_cents`, `max_daily_loss_cents` or `max_daily_alerts` |
+| P0-5 | "Only alert" and "trade for real" are two different things | **open (engineering project, not a defect)** | the seam is written down: `k15m/readiness.py` lists the 10 requirements a real-trading bot has to meet | the whole path - orders, fills, positions, cancels, the money, the risk - does not exist, and this bot's read-only guard (`k15m/kalshi.py`) actively refuses it |
+
+Nothing in this table may be read as "the bot is ready to trade".  P0-1,
+P0-4 and P0-5 are open, P0-2 is open because the journal itself is still
+booked from the bot's reading, and P0-3 is only closed as far as the
+*measurement* goes.
+
+`python -m k15m.readiness` is the authority on this table and it is
+deliberately more conservative than the code: it reports **4 P0 items open
+(P0-1, P0-2, P0-4, P0-5)** and exits 1.
+
+### P0-1 in detail: the take profit is a model
+
+A take profit in the journal is booked at exactly the target price of the
+alert.  A real taker order would have been filled at whatever the book
+offered, and a real maker order would only have been filled if somebody came
+to it.  The recorder does not write the depth of the book
+(`k15m/replay.py`), so there is nothing to check the fill against - not in
+the journal, not in the 307 MB session recording.
+
+What exists is the labelling: `k15m/provenance.py` classifies every row
+(`FILL_MODEL_TP_TARGET`, `TP_OBSERVED`, `SETTLED`, `OPEN`) and provides
+`verify_fill_against_depth(fill, depth, contracts)` for the day the depth is
+recorded.  Adding a depth column to the recorder is the only way to close
+this item, and that is a change to the live bots.
+
+### P0-4 in detail: the risk control that exists but is off
+
+`k15m/risk.py` reads the `risk` section of `config.yaml`:
+
+| key | meaning | default |
+|---|---|---|
+| `max_trade_cents` | the biggest stake one alert may risk | off |
+| `max_open_exposure_cents` | the biggest open exposure per asset (the rule the engine already had) | off (0) |
+| `max_total_exposure_cents` | the biggest open exposure over all assets | off |
+| `max_daily_loss_cents` | the daily circuit breaker: at or below −Xc of realized P/L no further alert is advised | off |
+| `max_daily_alerts` | the biggest number of alerts of one day | off |
+| `contracts_per_alert` | how many contracts one alert stakes | 1 |
+
+A missing key and a zero mean the same thing: the limit is off.  Nothing in
+`config.yaml` was changed, so the live bots behave exactly as before.
+
+The realized P/L of a day is booked on the **day of the alert**, not the day
+of the settlement: the journal has no close timestamp, and after a restart
+the day of the alert is the only one that is still known.  The live path and
+the seeded path (after a restart) agree on that rule.
+
+The limits can be replayed over the journal without touching a bot:
+
+```powershell
+.\.venv\Scripts\python.exe -m k15m.risk --logbook logs\alerts.csv --config config.yaml
+```
+
+### P0-5 in detail: the seam
+
+Turning this bot into a trading bot is not a bug fix, it is a new program:
+it needs order placement and cancellation, fill reporting, a position book,
+the money, and the risk control that sits on top of it.  This repository
+deliberately does not have those paths, and `k15m/kalshi.py` refuses them
+(`_assert_read_only`) so that a mistake cannot turn an alert into a trade.
+
+`k15m/readiness.py` is the checklist of what would have to exist:
+
+```powershell
+.\.venv\Scripts\python.exe -m k15m.readiness
+```
+
+It exits 1 while any P0 item is open - it is a gate, not a report.
+
+---
+
+## 5. What is not proven
+
+* the after-fee expectation of the setups (P0-3, sample too small),
+* whether a take profit would have been filled (P0-1, no depth recorded),
+* the risk limits that a real account would need (P0-4, no authorized
+  values),
+* the settlement of the live Windows bot (27 alerts, no official
+  reconciliation yet),
+* the behaviour of the fee models for a member account that is not a direct
+  member and not FCM cleared (the fee schedule covers the general case and
+  the listed non-standard series; a different clearing arrangement has to be
+  checked against the fee schedule of the account itself).
+
+---
+
+## 6. How to reproduce every number of this document
+
+```powershell
+# the fee-corrected official P/L of both samples
+.\.venv\Scripts\python.exe ..\win-analysis\check_official_fees.py
+
+# the whole-cent correction (225c vs 235c, 144c vs 148c)
+.\.venv\Scripts\python.exe ..\win-analysis\check_band_delta.py
+
+# the float vs Decimal difference (0.07c / 4.69c)
+.\.venv\Scripts\python.exe ..\win-analysis\check_float_delta.py
+
+# the fee-aware report of a journal
+.\.venv\Scripts\python.exe scripts\setup_stats.py logs\alerts.csv --fees
+
+# the readiness gate
+.\.venv\Scripts\python.exe -m k15m.readiness
+```
+
+## 7. The rules of the rollout
+
+* every new capability is default-off until a value is authorized and written
+  into `config.yaml`;
+* the live bots are not restarted and `config.yaml` is not edited without
+  the explicit go of the owner of the machines;
+* the 2026-12-19 10:30 comparison run (baseline vs. live, three windows,
+  two accounts) is the first point at which anything is deployed;
+* no order is ever placed by this tool: `k15m/kalshi.py` refuses the trading
+  endpoints, and the tests check that it does.

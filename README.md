@@ -1352,6 +1352,52 @@ average win pay for the recorded average loss
 is the only comparison that is fair between a cheap setup and an expensive
 one.
 
+### 7.8 The same measurement with the official fee (opt in)
+
+The numbers above are gross: one contract per alert, no fee, no slippage.
+Kalshi charges a quadratic fee on every matched trade, and on a 14c entry
+with a 12c take profit the fee of the two legs is about 2c - a sixth of the
+profit.  A strategy measured without the fee is a different strategy, so the
+fee is in the measurement too - but only when it is asked for:
+
+```powershell
+# the plain report (unchanged, byte for byte)
+.\.venv\Scripts\python.exe scripts\setup_stats.py logs\alerts.csv
+
+# the same measurement with the official fee in it
+.\.venv\Scripts\python.exe scripts\setup_stats.py logs\alerts.csv --fees
+
+# the take profit exit priced at the ask the bot actually saw
+.\.venv\Scripts\python.exe scripts\setup_stats.py logs\alerts.csv --fees --fee-source observed
+```
+
+The block is **appended at the end** of the report, so the plain report stays
+byte for byte what it was and the two machines (and an older run) stay
+comparable with it:
+
+```text
+MODEL                         n  legs  entry fee   exit fee  total fee      booked         net     ROI
+------------------------------------------------------------------------------------------------------
+direct member                86   143     87.55c     81.76c    169.31c     465.00c     295.69c   18.4%
+non-direct member            86   143    123.00c    112.00c    235.00c     465.00c     230.00c   14.3%
+direct member, maker exit    86   143     87.55c      0.00c     87.55c     465.00c     377.45c   23.5%
+```
+
+(The 86 alerts of the mac13 baseline, with the **gross** booked P/L of the
+journal.  With Kalshi's own settlement the same sample is +165c, and the
+direct member nets **−4.31c** - the difference between 465c and 165c is
+3 rows the bot settled differently than Kalshi did.  See
+`docs/live-trading-plan.md`.)
+
+The fee is the one of the official schedule
+(`fees = M x 0.07 x C x P x (1-P)`, page 2 of the fee PDF), with the balance
+change put on the user's grid ($0.0001 for a direct member, $0.01 for a
+non-direct member) and the fee being what is left of it.  A **maker** take
+profit exit is free on the `KX*15M` series (they are not in the "Non-Standard
+Fees" table, so the maker multiplier is 0).  The model is `k15m/fees.py`; it
+uses `Decimal`, because a binary float can put a leg on the wrong side of a
+grid boundary.
+
 ---
 
 ## 8. Run it 24/7 on a VPS
@@ -1512,6 +1558,10 @@ k15m/
   logbook.py        CSV journal
   report.py         read-only P/L report over the journal
   setup_stats.py    per-setup statistics + the sample gate (n >= 30, days >= 3)
+  fees.py           the official Kalshi fee model (taker/maker, buy/sell, Decimal)
+  risk.py           the risk limits (per trade, exposure, daily loss) - all default off
+  provenance.py     where a row's verdict came from (model fill / official settlement)
+  readiness.py      the checklist a real-trading bot would have to meet (fails closed)
   reconcile.py      read-only comparison against Kalshi's official results
   tune_dip_tp.py    read-only counterfactual for the dip take profit
   archive.py        splits the journal into eras (old rows -> archive file)
@@ -1530,7 +1580,37 @@ scripts/
 deploy/
   setup_ubuntu.sh   one-shot Ubuntu VPS setup
   k15m.service      systemd unit
+docs/
+  live-trading-plan.md  the risk review of 2026-12-16 and what was done about it
 tests/              pytest suite
 ```
 
 Run the tests with `./.venv/bin/python -m pytest -q`.
+
+---
+
+## 14. Before this bot trades money
+
+The bot alerts; it does not trade.  The read-only guard in `k15m/kalshi.py`
+refuses the order, the trade, the portfolio, the cancel and the FCM
+endpoints, and the test suite checks that it does.
+
+Before that changes, the risk review of 2026-12-16 has to be worked through.
+Its result - what is closed, what is still open (four of the five P0 items
+are), the fee-corrected numbers of the official settlement, the correction of
+the whole-cent reading of the price table, and the checklist a real-trading
+bot would have to meet - is in **[docs/live-trading-plan.md](docs/live-trading-plan.md)**.
+
+The short version:
+
+* the P/L of the journal is gross.  With the official fee and Kalshi's own
+  settlement, the 86 alerts of the baseline net **−4c** (direct member) or
+  **−70c** (non-direct), and the 51 alerts of 2026-12-16 net **+178c** or
+  **+139c**.  Both samples are below the gate of 30 closed alerts over 3
+  trading days, so neither of them may move a threshold;
+* the take profit in the journal is a **model** fill - the recorder writes no
+  order book depth, so whether it would have been filled is not measured;
+* the risk limits exist in `k15m/risk.py` but every one of them is off, and
+  the values that would turn them on have not been authorized;
+* `python -m k15m.readiness` is the gate: it lists the ten requirements and
+  exits 1 while any of them is open.
