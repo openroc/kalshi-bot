@@ -6,11 +6,13 @@ Why this exists
 The bot decides win/loss from its *own* price reading at the close - the
 Pyth spot feed.  Kalshi decides the official result from its own reference
 price: the CF Benchmarks 60 second average for the crypto series and a
-COMEX-style print for the metals.  The two references are not identical,
-and the measured basis (0.1% - 1.1%) is *larger* than the price move the
-setups trigger on (0.1% - 0.35%).  A trade that ended 0.2% away from the
-target can therefore be booked as a loss by the bot and settled as a win
-by Kalshi - or the other way round.
+Pyth index print for the metals (``Metal.Index.1OZGOLD/USD`` for
+``KXGOLD15M``, ``Metal.Index.SILVER/USD`` for ``KXSILVER15M``).  The two
+references are not identical, and the measured basis (0.16% - 1.70% over the
+baseline and today's samples) is *larger* than the price move the setups
+trigger on (0.1% - 0.35%).  A trade that ended 0.2% away from the target can
+therefore be booked as a loss by the bot and settled as a win by Kalshi - or
+the other way round.
 
 This module asks Kalshi what the official result was and compares it with
 what the journal says.  It is strictly read-only:
@@ -31,6 +33,21 @@ The journal is the source of truth for *what the bot did*; Kalshi is the
 source of truth for *what actually happened*.  Where they disagree, the
 journal's win/loss labels are wrong and every P/L number derived from them
 is wrong by the same amount.
+
+The fees
+--------
+The P/L of the journal is gross - Kalshi charges a quadratic fee on every
+matched trade (see :mod:`k15m.fees`).  Every row of the sidecar therefore
+also carries what the trade would have cost after the fee, for a direct
+member and for a non-direct member, and what the row is worth after it.
+Those columns are *appended* to the sidecar, so a consumer of the older
+columns keeps working.
+
+A take-profit exit is closed before the expiry, so it has two different
+values and they are kept apart: what the exit booked (with the fee of the
+exit leg) and what the position would have been worth if it had been held
+to the expiry (with the fee of the entry leg only - there is no settlement
+fee).  The two are never added together.
 """
 
 from __future__ import annotations
@@ -40,6 +57,7 @@ import asyncio
 import csv
 import json
 import sys
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
@@ -150,11 +168,20 @@ def official_target(market: Dict[str, Any]) -> Optional[float]:
 
 # ------------------------------------------------------------- comparison
 
+def _round2(value: Optional[Decimal]) -> Optional[float]:
+    """A fee amount as a number with two decimals (``None`` when there is none)."""
+    if value is None:
+        return None
+    return float(value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
 def compare_row(row: Dict[str, str], market: Dict[str, Any]) -> Dict[str, Any]:
     """
     Compare one journal row with Kalshi's official market state.
 
-    The returned dict is flat so it can be written to a CSV as is.
+    The returned dict is flat so it can be written to a CSV as is.  The fee
+    columns are appended at the end: the columns that were there before keep
+    their name, their order and their meaning.
     """
     ticker = str(row.get("ticker", "") or "")
     outcome = str(row.get("outcome", "") or "").strip().lower()
@@ -193,7 +220,7 @@ def compare_row(row: Dict[str, str], market: Dict[str, Any]) -> Dict[str, Any]:
     if outcome == "tp" and side is not None and official is not None and entry is not None:
         expiry_pnl = (100.0 - entry) if official == side else -entry
 
-    return {
+    result = {
         "alert_ts_iso": str(row.get("alert_ts_iso", "") or ""),
         "asset": str(row.get("asset", "") or ""),
         "setup": str(row.get("setup", "") or ""),
@@ -214,6 +241,59 @@ def compare_row(row: Dict[str, str], market: Dict[str, Any]) -> Dict[str, Any]:
         "basis_gap_pct": basis_gap,
         "market_status": str(market.get("status", "") or ""),
         "error": str(market.get("_error", "") or ""),
+    }
+    result.update(fee_columns(row, result))
+    return result
+
+
+def fee_columns(
+    row: Dict[str, str],
+    result: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    The fee columns of one row - appended to the sidecar, never in front of
+    the columns that were there before.
+
+    The P/L that the fee is taken off is the *corrected* P/L (the official
+    one) when there is a verdict, and the booked P/L of the take-profit exit
+    otherwise.  The counterfactual of a take-profit exit - what the position
+    would have been worth if it had been held to the expiry - is a
+    settlement, so it carries the fee of the entry leg only.
+    """
+    from .fees import (
+        DIRECT_MEMBER,
+        DIRECT_MEMBER_MAKER_EXIT,
+        NON_DIRECT_MEMBER,
+        row_fees,
+    )
+
+    pnl = result.get("corrected_pnl_cents")
+    if pnl is None:
+        pnl = result.get("booked_pnl_cents")
+
+    direct = row_fees(row, DIRECT_MEMBER)
+    non_direct = row_fees(row, NON_DIRECT_MEMBER)
+    maker_exit = row_fees(row, DIRECT_MEMBER_MAKER_EXIT)
+
+    def _net(pnl_value: Optional[float], fee_value: Decimal) -> Optional[float]:
+        if pnl_value is None:
+            return None
+        return _round2(Decimal(str(pnl_value)) - fee_value)
+
+    expiry = result.get("expiry_pnl_if_held_cents")
+    entry_fee = direct["entry_fee_cents"]
+
+    return {
+        "fee_entry_cents_direct": _round2(direct["entry_fee_cents"]),
+        "fee_exit_cents_direct": _round2(direct["exit_fee_cents"]),
+        "fee_total_cents_direct": _round2(direct["total_fee_cents"]),
+        "net_pnl_cents_direct": _net(pnl, direct["total_fee_cents"]),
+        # The take-profit counterfactual: a settlement, no exit leg.
+        "net_expiry_pnl_cents_direct": _net(expiry, entry_fee),
+        "fee_total_cents_non_direct": _round2(non_direct["total_fee_cents"]),
+        "net_pnl_cents_non_direct": _net(pnl, non_direct["total_fee_cents"]),
+        "fee_total_cents_direct_maker_exit": _round2(maker_exit["total_fee_cents"]),
+        "net_pnl_cents_direct_maker_exit": _net(pnl, maker_exit["total_fee_cents"]),
     }
 
 
@@ -246,6 +326,14 @@ def summarize(comparisons: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         if not c["official_side"] and not c["error"] and c["outcome"] in ("win", "loss")
     ]
 
+    # What the sample is worth after the fee.  The corrected P/L of a settled
+    # row is the official one, the P/L of a take-profit exit is what the exit
+    # booked - the two are never mixed.
+    def _net_total(rows: Iterable[Dict[str, Any]], key: str) -> float:
+        return sum(float(c.get(key) or 0.0) for c in rows)
+
+    valued = [c for c in comparisons if c.get("net_pnl_cents_direct") is not None]
+
     return {
         "settled_checked": len(settled),
         "agree": len(agree),
@@ -264,6 +352,21 @@ def summarize(comparisons: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "pending_pnl_cents": _total(pending, "booked_pnl_cents"),
         "unresolved": len([c for c in comparisons if not c["official_side"] and not c["error"]]),
         "errors": len([c for c in comparisons if c["error"]]),
+        # What the sample is worth after the fee.
+        "fee_total_cents_direct": _net_total(valued, "fee_total_cents_direct"),
+        "net_pnl_cents_direct": _net_total(valued, "net_pnl_cents_direct"),
+        "settled_net_pnl_cents_direct": _net_total(
+            [c for c in valued if c.get("match") is not None], "net_pnl_cents_direct"),
+        "net_pnl_cents_non_direct": _net_total(valued, "net_pnl_cents_non_direct"),
+        "net_pnl_cents_direct_maker_exit": _net_total(
+            valued, "net_pnl_cents_direct_maker_exit"),
+        "fee_total_cents_non_direct": _net_total(valued, "fee_total_cents_non_direct"),
+        # The take-profit exits, each on its own: the booked exit (with the fee
+        # of the exit leg) and the counterfactual of holding to the expiry
+        # (a settlement, so the entry leg only).
+        "tp_net_booked_cents_direct": _net_total(tp_rows, "net_pnl_cents_direct"),
+        "tp_net_held_cents_direct": _net_total(tp_rows, "net_expiry_pnl_cents_direct"),
+        "valued_rows": len(valued),
     }
 
 
@@ -327,6 +430,27 @@ def format_summary(summary: Dict[str, Any]) -> List[str]:
         f"settled P/L (booked)   : {_cents(summary['booked_pnl_cents'])}",
         f"settled P/L (official) : {_cents(summary['corrected_pnl_cents'])}",
     ]
+    if summary.get("valued_rows"):
+        lines.append("")
+        lines.append("after the official fee:")
+        lines.append(
+            f"  settled P/L (official, direct member) : "
+            f"{_cents(summary.get('settled_net_pnl_cents_direct', 0))}"
+        )
+        lines.append(
+            f"  the whole sample (direct member)       : "
+            f"{_cents(summary.get('net_pnl_cents_direct', 0))}"
+            f"  (fees {_cents(summary.get('fee_total_cents_direct', 0))})"
+        )
+        lines.append(
+            f"  the whole sample (non-direct member)   : "
+            f"{_cents(summary.get('net_pnl_cents_non_direct', 0))}"
+            f"  (fees {_cents(summary.get('fee_total_cents_non_direct', 0))})"
+        )
+        lines.append(
+            f"  the whole sample (maker exit)           : "
+            f"{_cents(summary.get('net_pnl_cents_direct_maker_exit', 0))}"
+        )
     if summary["by_asset"]:
         lines.append("")
         lines.append(f"{'ASSET':12} {'CHECKED':>8} {'AGREE':>6} {'DISAGREE':>9}")
@@ -345,6 +469,15 @@ def format_summary(summary: Dict[str, Any]) -> List[str]:
         lines.append(f"  booked (closed at the target) : {_cents(summary['tp_booked_pnl_cents'])}")
         lines.append(f"  if held to the expiry instead  : {_cents(summary['tp_held_pnl_cents'])}")
         lines.append(f"  the take-profit rule saved      : {_cents(summary['tp_saved_cents'])}")
+        lines.append("after the fee (the two are never added together):")
+        lines.append(
+            f"  booked, with the fee of the exit leg : "
+            f"{_cents(summary.get('tp_net_booked_cents_direct', 0))}"
+        )
+        lines.append(
+            f"  held to the expiry, entry leg only   : "
+            f"{_cents(summary.get('tp_net_held_cents_direct', 0))}"
+        )
     lines.append("")
     lines.append(f"journal total P/L (settled + tp)  : {_cents(summary['journal_total_pnl_cents'])}")
     if summary["pending"]:
@@ -359,6 +492,9 @@ def format_summary(summary: Dict[str, Any]) -> List[str]:
     lines.append("'BOT' is the side the journal says won, 'KALSHI' the official result.")
     lines.append("A MISMATCH means the bot's own price reading disagreed with the")
     lines.append("settlement, so that row's win/loss label (and its P/L) is wrong.")
+    if summary.get("sidecar"):
+        lines.append("")
+        lines.append(f"every number above is a row of the sidecar: {summary['sidecar']}")
     return lines
 
 
@@ -371,6 +507,9 @@ CAVEATS = [
     "  source than Kalshi settles against; it is not proof of a bad trade",
     "- a take-profit exit was closed before the expiry, so it has no verdict;",
     "  Kalshi's result only shows whether the direction was right in the end",
+    "- the fee columns use the official quadratic fee schedule and the balance",
+    "  grid of the account; they do not include slippage, and the take profit",
+    "  exit is modelled at the target - a fill at that price is not certain",
 ]
 
 
@@ -443,6 +582,7 @@ async def run(args: argparse.Namespace) -> int:
     summary = summarize(comparisons)
 
     write_csv(args.out, comparisons)
+    summary["sidecar"] = str(args.out)
 
     if args.json:
         print(json.dumps({"summary": summary, "trades": comparisons}, indent=2, default=str))

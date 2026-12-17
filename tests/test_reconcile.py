@@ -258,6 +258,100 @@ def test_write_csv_leaves_the_journal_alone(tmp_path):
     assert rows[1]["match"] == "False"
 
 
+# ------------------------------------------------------------- the fees
+def test_the_fee_columns_are_appended_at_the_end():
+    """
+    The columns that were there before keep their name, their order and their
+    meaning - the fee columns are added behind them, so an older consumer of
+    the sidecar keeps working.
+    """
+    old = [
+        "alert_ts_iso", "asset", "setup", "ticker", "direction", "entry_ask_cents",
+        "outcome", "booked_pnl_cents", "corrected_pnl_cents", "expiry_pnl_if_held_cents",
+        "settlement_price", "journal_target", "kalshi_target", "target_match",
+        "bot_side", "official_side", "match", "basis_gap_pct", "market_status", "error",
+    ]
+    result = compare_row(
+        _row(direction="NO", outcome="loss", entry_ask_cents=13, pnl_cents=-13,
+             settlement_price=100.5, target_price=100.0, ticker="KXTEST-1"),
+        _market(result="yes", floor_strike=100.0),
+    )
+    assert list(result.keys())[:len(old)] == old
+    assert list(result.keys())[len(old):] == [
+        "fee_entry_cents_direct",
+        "fee_exit_cents_direct",
+        "fee_total_cents_direct",
+        "net_pnl_cents_direct",
+        "net_expiry_pnl_cents_direct",
+        "fee_total_cents_non_direct",
+        "net_pnl_cents_non_direct",
+        "fee_total_cents_direct_maker_exit",
+        "net_pnl_cents_direct_maker_exit",
+    ]
+
+
+def test_a_settled_row_carries_the_fee_of_the_entry_leg_only():
+    # A position that is held to the expiry has one leg and no settlement fee.
+    result = compare_row(
+        _row(direction="NO", outcome="loss", entry_ask_cents=13, pnl_cents=-13,
+             settlement_price=100.5, target_price=100.0, ticker="KXTEST-1"),
+        _market(result="yes", floor_strike=100.0),
+    )
+    assert result["fee_entry_cents_direct"] == 0.8
+    assert result["fee_exit_cents_direct"] == 0.0
+    assert result["fee_total_cents_direct"] == 0.8
+    assert result["net_pnl_cents_direct"] == -13.8
+    # The non-direct member pays on the cent grid: 1c for a 13c entry.
+    assert result["fee_total_cents_non_direct"] == 1.0
+    assert result["net_pnl_cents_non_direct"] == -14.0
+
+
+def test_a_take_profit_exit_carries_the_fee_of_both_legs():
+    result = compare_row(
+        _row(direction="YES", outcome="tp", entry_ask_cents=13, pnl_cents=15,
+             tp_target_cents=28, ticker="KXTEST-3"),
+        _market(result="no"),
+    )
+    assert result["fee_entry_cents_direct"] == 0.8
+    assert result["fee_exit_cents_direct"] == 1.42
+    assert result["fee_total_cents_direct"] > result["fee_entry_cents_direct"]
+    assert result["net_pnl_cents_direct"] == 15 - result["fee_total_cents_direct"]
+
+
+def test_the_counterfactual_of_a_take_profit_has_no_exit_leg():
+    # Held to the expiry is a settlement: the entry leg only, and never the
+    # fee of the exit that did not happen.
+    result = compare_row(
+        _row(direction="YES", outcome="tp", entry_ask_cents=13, pnl_cents=15,
+             tp_target_cents=28, ticker="KXTEST-3"),
+        _market(result="no"),
+    )
+    assert result["expiry_pnl_if_held_cents"] == -13.0
+    assert result["net_expiry_pnl_cents_direct"] == -13 - result["fee_entry_cents_direct"]
+    assert result["net_expiry_pnl_cents_direct"] != result["net_pnl_cents_direct"]
+
+
+def test_the_summary_reports_what_the_sample_is_worth_after_the_fee():
+    tp = compare_row(
+        _row(direction="YES", outcome="tp", entry_ask_cents=13, pnl_cents=15,
+             tp_target_cents=28, ticker="KXTEST-3", asset="btc", setup="fade"),
+        _market(result="no"),
+    )
+    summary = summarize([tp])
+    assert summary["tp_net_booked_cents_direct"] == tp["net_pnl_cents_direct"]
+    assert summary["tp_net_held_cents_direct"] == tp["net_expiry_pnl_cents_direct"]
+    text = "\n".join(format_summary(summary))
+    assert "after the official fee" in text
+    assert "held to the expiry, entry leg only" in text
+
+
+def test_the_summary_names_the_sidecar_the_numbers_come_from():
+    summary = summarize(_two_comparisons())
+    summary["sidecar"] = "logs/reconciliation.csv"
+    text = "\n".join(format_summary(summary))
+    assert "logs/reconciliation.csv" in text
+
+
 # ------------------------------------------------------------- fetching
 
 def test_fetch_markets_never_raises(tmp_path):
