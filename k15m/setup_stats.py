@@ -31,6 +31,16 @@ must not be added up.  The rows are therefore deduplicated by
 ``(ticker, setup, direction)`` - one contract, one setup and one side is one
 signal, however many bots saw it.  ``--reference`` names the journal that
 wins when the same alert shows up twice.
+
+The numbers above are gross: one contract per alert, no fee, no slippage.
+The official Kalshi fee is not small compared to what the setups make, so it
+has to be in the measurement.  The fee-aware block is therefore opt in::
+
+    python scripts/setup_stats.py logs/alerts.csv --fees
+
+It is appended at the end of the report; the plain report stays byte for byte
+what it was, so the two machines can still be compared against each other and
+against an older run.
 """
 
 from __future__ import annotations
@@ -44,6 +54,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .fees import MODELS, format_cents, format_pct, summarize
 from .report import (
     SOURCE_KEY,
     filter_rows,
@@ -554,6 +565,118 @@ def format_stats(stats: Dict[str, Any], title: str = "per setup") -> List[str]:
     return lines
 
 
+# ------------------------------------------------------------------ fees
+def closed_rows(rows: Sequence[Dict[str, str]]) -> List[Dict[str, str]]:
+    """The rows that carry a result - the fee of an open alert is not due."""
+    return [row for row in rows if outcome_of(row) in _CLOSED]
+
+
+def fee_stats(
+    rows: Sequence[Dict[str, str]],
+    source: str = "target",
+) -> Dict[str, Dict[str, Any]]:
+    """
+    The fee-aware measurement of the closed rows, one entry per fee model.
+
+    ``source`` decides how the take profit exit is priced: ``target`` (the
+    price the alert asked for - the optimistic bound the journal books) or
+    ``observed`` (the ask the bot actually saw when the target was hit - the
+    price a taker would have paid).
+    """
+    closed = closed_rows(rows)
+    out: Dict[str, Dict[str, Any]] = {}
+    for key, model in MODELS.items():
+        out[key] = summarize(closed, model, source=source)
+    return out
+
+
+def format_fee_block(
+    rows: Sequence[Dict[str, str]],
+    source: str = "target",
+) -> List[str]:
+    """
+    The fee-aware block - the same measurement with the official fee in it.
+
+    It is appended to the report only when it is asked for, so the plain
+    report stays exactly what it was.
+    """
+    closed = closed_rows(rows)
+    lines: List[str] = []
+    lines.append("")
+    lines.append("the same measurement with the official fee in it")
+    lines.append("=" * 72)
+    if not closed:
+        lines.append("no closed alerts in the journal(s)")
+        return lines
+    header = (
+        f"{'MODEL':26} {'n':>4} {'legs':>5} {'entry fee':>10} {'exit fee':>10} "
+        f"{'total fee':>10} {'booked':>11} {'net':>11} {'ROI':>7}"
+    )
+    lines.append(header)
+    lines.append("-" * len(header))
+    stats = fee_stats(rows, source=source)
+    for key, model in MODELS.items():
+        s = stats[key]
+        lines.append(
+            f"{model.name:26} {s['closed']:4} {s['legs']:5} "
+            f"{format_cents(s['entry_fee_cents']):>10} "
+            f"{format_cents(s['exit_fee_cents']):>10} "
+            f"{format_cents(s['fee_cents']):>10} "
+            f"{format_cents(s['booked_pnl_cents']):>11} "
+            f"{format_cents(s['net_pnl_cents']):>11} "
+            f"{format_pct(s['roi_on_turnover']):>7}"
+        )
+    lines.append("")
+    for key, model in MODELS.items():
+        lines.append(f"  {model.name}: {model.description}")
+
+    # per setup, with the direct member model - the common case
+    lines.append("")
+    lines.append("per setup, direct member")
+    sub = (
+        f"{'SETUP':16} {'n':>4} {'booked':>11} {'fees':>10} {'net':>11} "
+        f"{'ROI':>7}"
+    )
+    lines.append(sub)
+    lines.append("-" * len(sub))
+    by_setup: Dict[str, List[Dict[str, str]]] = {}
+    for row in closed:
+        by_setup.setdefault(str(row.get("setup", "") or "?"), []).append(row)
+    for name in sorted(by_setup):
+        s = summarize(by_setup[name], MODELS["direct"], source=source)
+        lines.append(
+            f"{name:16} {s['closed']:4} "
+            f"{format_cents(s['booked_pnl_cents']):>11} "
+            f"{format_cents(s['fee_cents']):>10} "
+            f"{format_cents(s['net_pnl_cents']):>11} "
+            f"{format_pct(s['roi_on_turnover']):>7}"
+        )
+
+    lines.append("")
+    lines.append(
+        "  the take profit exit is modelled at the target price (the "
+        "optimistic bound of the journal);"
+    )
+    lines.append(
+        "  --fee-source observed uses the ask the bot actually saw instead."
+    )
+    lines.append(
+        "  the fee is not slippage, and the journal has no order book depth:"
+    )
+    lines.append(
+        "  whether a take profit would have been filled at all is not measured "
+        "here."
+    )
+    lines.append(
+        "  the numbers above are the booked results of the journal; the "
+        "official"
+    )
+    lines.append(
+        "  settlement can differ - see k15m/reconcile.py for the corrected P/L."
+    )
+    return lines
+
+
 # --------------------------------------------------------------------- cli
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
@@ -578,6 +701,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--since", default=None, help="only alerts after this time")
     parser.add_argument("--until", default=None, help="only alerts before this time")
     parser.add_argument("--json", action="store_true", help="print JSON instead of text")
+    parser.add_argument(
+        "--fees", action="store_true",
+        help=(
+            "append the fee-aware measurement (the official Kalshi fee in "
+            "the P/L).  The plain report is unchanged without it."
+        ),
+    )
+    parser.add_argument(
+        "--fee-source", choices=("target", "observed"), default="target",
+        help=(
+            "how the take profit exit is priced in the fee block: the target "
+            "price of the alert (default) or the ask the bot actually saw"
+        ),
+    )
     args = parser.parse_args(argv)
 
     rows = read_journals(args.journals)
@@ -590,6 +727,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     stats["reference"] = reference
 
     if args.json:
+        if args.fees:
+            stats["fees"] = fee_stats(rows, source=args.fee_source)
         print(json.dumps(stats, indent=2, default=str))
         return 0
 
@@ -606,6 +745,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "No --reference given: the rows of the first journal that holds "
                 "the alert were kept.  Pass --reference <journal> to be explicit."
             )
+    if args.fees:
+        for line in format_fee_block(rows, source=args.fee_source):
+            print(line)
     return 0
 
 
