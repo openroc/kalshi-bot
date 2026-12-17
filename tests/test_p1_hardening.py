@@ -122,6 +122,18 @@ def test_a_rate_limited_read_waits_and_asks_again(no_sleep):
     assert no_sleep == [3.0]
 
 
+def test_the_server_may_ask_for_a_wait_with_a_date(no_sleep):
+    when = datetime.now(timezone.utc) + timedelta(seconds=10)
+    session = FakeSession([
+        FakeResponse(429, headers={"Retry-After": format_datetime(when, usegmt=True)}),
+        FakeResponse(200, {"ok": True}),
+    ])
+    client = KalshiClient({"base_url": "https://example.invalid"}, session)
+    assert asyncio.run(client._get("/markets")) == {"ok": True}
+    assert len(no_sleep) == 1
+    assert 5 <= no_sleep[0] <= 10
+
+
 def test_the_wait_grows_when_the_server_says_nothing(no_sleep):
     session = FakeSession([
         FakeResponse(429),

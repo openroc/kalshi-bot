@@ -563,13 +563,24 @@ async def run_live(args: argparse.Namespace) -> int:
 
         # ---------------- telegram commands --------------------------
         if telegram:
-            await telegram.start_polling(build_command_handler(engine, config, settings, logbook))
-            if not dry_run and may_alert:
-                await telegram.send(
-                    "🟢 <b>kalshi15m-alerts is online.</b>\n"
-                    "Alerts only - the bot never places trades.\n"
-                    f"Node: {node_id}\n"
-                    "/status for the current setup, /help for commands."
+            if may_alert:
+                await telegram.start_polling(
+                    build_command_handler(engine, config, settings, logbook)
+                )
+                if not dry_run:
+                    await telegram.send(
+                        "🟢 <b>kalshi15m-alerts is online.</b>\n"
+                        "Alerts only - the bot never places trades.\n"
+                        f"Node: {node_id}\n"
+                        "/status for the current setup, /help for commands."
+                    )
+            else:
+                # A muted machine does not poll for commands either: two
+                # long polls with the same token fight each other (and
+                # Telegram answers the second one with a conflict).
+                log.info(
+                    "node %s is muted - no commands are polled and no alert is sent",
+                    node_id or "?",
                 )
 
         # ---------------- main loop ----------------------------------

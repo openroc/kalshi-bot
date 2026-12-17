@@ -1622,9 +1622,10 @@ nothing - the read was simply lost.  Now it waits and asks again:
 * the `Retry-After` of the server is honoured - as a number of seconds
   (`"5"`) and as an HTTP date (`"Wed, 21 Oct 2015 07:28:00 GMT"`);
 * when the server says nothing, the wait grows exponentially (1 s, 2 s, 4 s);
-* a single wait is never longer than 20 s and the total waiting time of one
-  request never passes 45 s - a busy afternoon slows the reads down, it does
-  not block the alert loop;
+* a single wait is never longer than 20 s and the total *waiting* time of
+  one request (the sum of the sleeps between the attempts) never passes
+  45 s - a busy afternoon slows the reads down, it does not block the alert
+  loop; the network time of the attempts themselves is on top of that;
 * after three retries the read gives up, exactly as before.
 
 The wait is a plain `asyncio.sleep`, so a shutdown cancels it at once.
@@ -1633,10 +1634,11 @@ The wait is a plain `asyncio.sleep`, so a shutdown cancels it at once.
 without a limit - the mac13 box reached 362 MB in a few days.  It is now
 rotated when it passes `logging.record_max_mb` (64 MB): the live file is
 moved aside to `logs/session.jsonl.<YYYYmmdd-HHMMSS>` and a new one is
-started.  The old segments are **not** thrown away: `logging.record_backups`
-(default 3) of them are kept, and the replay reads all of them together, in
-the order they were written.  A replay of a rotated recording therefore sees
-the whole session, not only its newest part.
+started.  `logging.record_backups` (default 3) of the rotated segments are
+kept next to the live file - **older ones are deleted** - and the replay
+reads all of them together, in the order they were written.  A replay of a
+rotated recording therefore sees the whole session that is still on disk,
+not only its newest part; the segments beyond the third are gone.
 
 **The machine says who it is (P1-6).**  Both boxes fire the same signal, so
 the trader has to know which one an alert came from.  The journal has no
