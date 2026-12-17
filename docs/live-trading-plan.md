@@ -219,9 +219,20 @@ profit - and writes it to its own file.
   columns at the end of its output and sets `depth_verified` to `yes` only
   when the depth says the exit was fillable (`fillable` / `not_fillable` /
   `unknown`).
+* **The matching.**  The capture runs *after* the alert was journalled, so the
+  sample of an alert lies a little later than the alert itself.  The reader
+  therefore looks **forward**: the entry sample is the first entry sample of
+  that ticker at or after the alert (within 5 minutes), the exit sample the
+  first exit sample at or after that entry sample (within 2 hours).  A ticker
+  that is alerted twice has two entries and two exits, and each alert gets its
+  own pair.  When there is no sample in the window the answer is "no depth" -
+  the book of an earlier alert is never borrowed.
 * **The guard.**  `GET /markets/{ticker}/orderbook` is the one path the
   read-only guard lets through; orders, portfolio, cancels and everything else
   are still refused, and the tests check it.
+* **The probe.**  `scripts/probe_depth.py` reads the book of an open market
+  and writes one sample in the format of the sidecar, without starting the
+  bot and without writing to the journal.
 
 What this does **not** do: it does not change how a take profit is booked (it
 is still booked at the target price), it does not reach the alerts of the
@@ -247,6 +258,14 @@ The realized P/L of a day is booked on the **day of the alert**, not the day
 of the settlement: the journal has no close timestamp, and after a restart
 the day of the alert is the only one that is still known.  The live path and
 the seeded path (after a restart) agree on that rule.
+
+The **offline replay** (`k15m/risk.py --logbook`) books it on the same day.
+It used to book it at the close, which moved an alert of 23:59 into the next
+day: the daily distribution of the replay then disagreed with the journal it
+replays, and the daily loss limit would have tripped on a day the bot never
+lost money on.  The replay now agrees with the bot - the per-day P/L of the
+replay and of the journal are the same numbers (2026-12-12 … 2026-12-17:
+−59c, −241c, +83c, +325c, +507c, +137c).
 
 The limits can be replayed over the journal without touching a bot:
 
@@ -308,7 +327,7 @@ It exits 1 while any P0 item is open - it is a gate, not a report.
 
 # a live order book, read with the new client and written with the recorder
 $env:KALSHI_PROXY="http://127.0.0.1:1080"   # only needed on a blocked network
-.\.venv\Scripts\python.exe ..\win-analysis\probe_depth_live.py
+.\.venv\Scripts\python.exe scripts\probe_depth.py
 ```
 
 ## 7. The rules of the rollout

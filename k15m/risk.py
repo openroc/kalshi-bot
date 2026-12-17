@@ -57,6 +57,13 @@ The journal records when an alert fired and what it ended up being, but not
 when it was closed.  A take profit therefore closes at the expiry in the
 replay, which keeps the position open longer than it really was - the replay
 is on the conservative side, never the flattering one.
+
+The **P/L** of an alert is booked on the day the alert fired, in the replay as
+well as in the bot: the release of the stake happens at the close, the
+booking of the P/L happens on the day the risk was taken.  A replay that
+booked the P/L at the close would move an alert of 23:59 into the next day
+and would disagree with the bot it replays - and the daily loss limit would
+then trip on a day the bot never lost money on.
 """
 
 from __future__ import annotations
@@ -420,9 +427,10 @@ def replay(
     What would the limits have done to this journal?
 
     The journal is replayed in the order the alerts fired: a position is
-    opened when its alert fires and released when its contract closes, and
-    the P/L is booked at that moment.  An alert that a limit would have
-    blocked is counted and not opened.
+    opened when its alert fires and released when its contract closes.  The
+    P/L is booked on the day the alert fired - the same rule the bot and the
+    seeding use - so the replay and the bot agree on every day.  An alert
+    that a limit would have blocked is counted and not opened.
 
     The result is what the limits would have cost or saved on this sample -
     it is a measurement of the limits, not a claim about the future.
@@ -437,15 +445,21 @@ def replay(
     blocked: List[Dict[str, Any]] = []
     blocked_by: Dict[str, int] = {}
     allowed = 0
-    closing: List[Tuple[float, int, str, int, Optional[float]]] = []
+    closing: List[Tuple[float, int, str, int, Optional[float], float]] = []
     counter = 0
 
     def close_due(now: float) -> None:
         while closing and closing[0][0] <= now:
-            _close_ts_value, _seq, asset, stake, pnl = heapq.heappop(closing)
+            _close_ts_value, _seq, asset, stake, pnl, alert_ts = heapq.heappop(closing)
             book.note_close(asset, stake)
             if pnl is not None:
-                book.note_pnl(pnl, _close_ts_value)
+                # The P/L belongs to the day the *alert* fired - the same rule
+                # the engine and the seeding use.  The position is released at
+                # the close, but the P/L is booked on the day the risk was
+                # taken; booking it at the close would move an alert of 23:59
+                # into the next day and would make the replay disagree with
+                # the bot it replays.
+                book.note_pnl(pnl, alert_ts)
 
     for row in ordered:
         ts = _row_ts(row) or 0.0
@@ -473,7 +487,7 @@ def replay(
         pnl = _row_float(row.get("pnl_cents"))
         heapq.heappush(
             closing,
-            (_close_ts(row, ts) or ts, counter, asset, stake, pnl),
+            (_close_ts(row, ts) or ts, counter, asset, stake, pnl, ts),
         )
 
     close_due(float("inf"))

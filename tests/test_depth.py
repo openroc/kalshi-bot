@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import time
 from decimal import Decimal
 
 import pytest
@@ -28,6 +29,7 @@ from k15m.depth import (
     DepthIndex,
     DepthRecorder,
     parse_orderbook,
+    row_ts,
 )
 from k15m.engine import Engine
 from k15m.kalshi import Contract, ReadOnlyViolation, _assert_read_only
@@ -346,6 +348,87 @@ def test_without_a_recorder_nothing_is_captured(config, tmp_path, monkeypatch):
 
 # ------------------------------------------------------------- the sidecar
 
+def _at(text: str) -> float:
+    """A local time as a timestamp."""
+    return time.mktime(time.strptime(text, "%Y-%m-%dT%H:%M:%S"))
+
+
+def _depth_row(ts_iso: str, event: str, **fields) -> dict:
+    """One row of the depth sidecar, as the recorder writes it."""
+    row = {
+        "ts_iso": ts_iso,
+        "ticker": "KXTEST",
+        "asset": "gold",
+        "event": event,
+        "direction": "yes",
+        "source": "rest_orderbook",
+        "yes_bid_cents": "13.00",
+        "yes_bid_size": "10256.88",
+        "yes_ask_cents": "12.00",
+        "yes_ask_size": "4021",
+        "no_bid_cents": "88.00",
+        "no_bid_size": "4021",
+        "no_ask_cents": "87.00",
+        "no_ask_size": "10256.88",
+        "yes_levels": "165",
+        "no_levels": "114",
+    }
+    row.update(fields)
+    return row
+
+
+def test_the_entry_sample_is_the_one_that_was_taken_after_the_alert():
+    """
+    The capture is taken after the alert was written to the journal, so the
+    sample of an alert lies *after* the alert - a lookup that only looked
+    backwards would never find it.
+    """
+    index = DepthIndex([
+        _depth_row("2026-12-17T10:00:03", "entry"),
+        _depth_row("2026-12-17T10:05:00", "exit"),
+    ])
+    entry = index.entry_for("KXTEST", _at("2026-12-17T10:00:00"))
+    assert entry is not None
+    assert entry["ts_iso"] == "2026-12-17T10:00:03"
+
+
+def test_an_alert_without_a_capture_has_no_entry_sample():
+    """
+    The sample of an earlier alert of the same ticker is a different book -
+    it must not be used as the book of a later alert.
+    """
+    index = DepthIndex([_depth_row("2026-12-17T10:00:03", "entry")])
+    assert index.entry_for("KXTEST", _at("2026-12-17T11:00:00")) is None
+
+
+def test_a_ticker_that_is_alerted_twice_pairs_its_own_exit():
+    """
+    A ticker can be alerted more than once.  Each alert has its own entry
+    sample and its own exit sample, and the exit of the first alert must not
+    be paired with the second one.
+    """
+    index = DepthIndex([
+        _depth_row("2026-12-17T10:00:03", "entry", yes_bid_cents="13.00"),
+        _depth_row("2026-12-17T10:04:00", "exit", yes_bid_cents="36.00"),
+        _depth_row("2026-12-17T11:00:02", "entry", yes_bid_cents="20.00"),
+        _depth_row("2026-12-17T11:03:00", "exit", yes_bid_cents="41.00"),
+    ])
+
+    first = index.entry_for("KXTEST", _at("2026-12-17T10:00:00"))
+    assert first is not None and first["yes_bid_cents"] == "13.00"
+    first_exit = index.exit_for(
+        "KXTEST", _at("2026-12-17T10:00:00"), after=row_ts(first)
+    )
+    assert first_exit is not None and first_exit["yes_bid_cents"] == "36.00"
+
+    second = index.entry_for("KXTEST", _at("2026-12-17T11:00:00"))
+    assert second is not None and second["yes_bid_cents"] == "20.00"
+    second_exit = index.exit_for(
+        "KXTEST", _at("2026-12-17T11:00:00"), after=row_ts(second)
+    )
+    assert second_exit is not None and second_exit["yes_bid_cents"] == "41.00"
+
+
 def test_the_depth_index_finds_the_sample_of_the_entry_and_of_the_exit():
     rows = [
         {
@@ -416,3 +499,112 @@ def test_the_depth_columns_are_appended_at_the_end_of_the_reconciliation():
     # Without a depth sidecar the verdict cannot be given.
     assert result["depth_fill_verdict"] == "unknown"
     assert result["depth_exit_recorded"] == "no"
+
+
+# ------------------------------------------------------- the reconciliation
+
+def _journal_row(**fields) -> dict:
+    """One journal row, as the bot writes it."""
+    row = {
+        "alert_ts_iso": "2026-12-17T10:00:00",
+        "asset": "gold",
+        "setup": "dip",
+        "ticker": "KXTEST",
+        "direction": "yes",
+        "entry_ask_cents": "12",
+        "outcome": "tp",
+        "tp_target_cents": "36.00",
+        "odds_at_tp": "36.00",
+        "pnl_cents": "24",
+    }
+    row.update(fields)
+    return row
+
+
+def _reconciled(row: dict, rows: list) -> dict:
+    from k15m.reconcile import compare_row
+
+    return compare_row(row, {"status": "open"}, DepthIndex(rows))
+
+
+def test_the_reconciliation_says_that_the_exit_was_fillable():
+    """
+    The point of the depth: was there size behind the price the exit was
+    booked at?
+    """
+    rows = [
+        _depth_row("2026-12-17T10:00:03", "entry"),
+        _depth_row(
+            "2026-12-17T10:05:00",
+            "exit",
+            yes_bid_cents="36.00",
+            yes_bid_size="500",
+        ),
+    ]
+    result = _reconciled(_journal_row(), rows)
+    assert result["depth_entry_recorded"] == "yes"
+    assert result["depth_entry_price_cents"] == Decimal("12.00")
+    assert result["depth_exit_recorded"] == "yes"
+    assert result["depth_exit_price_cents"] == Decimal("36.00")
+    assert result["depth_exit_size"] == Decimal("500")
+    assert result["depth_fill_verdict"] == "fillable"
+    # A fill that was checked against the book is marked as such.
+    assert result["depth_verified"] == "yes"
+
+
+def test_the_reconciliation_says_that_the_exit_was_not_fillable():
+    """There was not enough size behind the price of the exit."""
+    rows = [
+        _depth_row("2026-12-17T10:00:03", "entry"),
+        _depth_row(
+            "2026-12-17T10:05:00",
+            "exit",
+            yes_bid_cents="36.00",
+            yes_bid_size="0.5",
+        ),
+    ]
+    result = _reconciled(_journal_row(), rows)
+    assert result["depth_fill_verdict"] == "not_fillable"
+    assert result["depth_verified"] != "yes"
+
+
+def test_the_reconciliation_keeps_the_sub_cent_tick_of_the_price():
+    """
+    The books of these markets have a 0.1c step.  A bid of 35.90c is not
+    36c, and rounding it would turn a "not fillable" exit into a
+    "fillable" one.
+    """
+    rows = [
+        _depth_row("2026-12-17T10:00:03", "entry"),
+        _depth_row(
+            "2026-12-17T10:05:00",
+            "exit",
+            yes_bid_cents="35.90",
+            yes_bid_size="500",
+        ),
+    ]
+    result = _reconciled(_journal_row(tp_target_cents="36.00"), rows)
+    assert result["depth_exit_price_cents"] == Decimal("35.90")
+    assert result["depth_fill_verdict"] == "not_fillable"
+
+
+def test_the_reconciliation_of_a_settled_contract_has_no_exit():
+    """A contract that was settled at the expiry has no exit to fill."""
+    rows = [_depth_row("2026-12-17T10:00:03", "entry")]
+    result = _reconciled(
+        _journal_row(outcome="win", tp_target_cents="", odds_at_tp=""),
+        rows,
+    )
+    assert result["depth_entry_recorded"] == "yes"
+    assert result["depth_exit_recorded"] == "no"
+    assert result["depth_fill_verdict"] == "not_applicable"
+
+
+def test_the_reconciliation_of_an_alert_without_a_depth_says_nothing():
+    """
+    An alert that was fired before the capture was switched on has no depth:
+    the verdict stays "unknown" instead of being guessed.
+    """
+    result = _reconciled(_journal_row(), [])
+    assert result["depth_entry_recorded"] == "no"
+    assert result["depth_fill_verdict"] == "unknown"

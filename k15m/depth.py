@@ -385,7 +385,10 @@ def load_depth(path: str | Path) -> List[Dict[str, str]]:
         return []
 
 
-def _row_ts(row: Dict[str, str]) -> Optional[float]:
+def row_ts(row: Optional[Dict[str, str]]) -> Optional[float]:
+    """The time of a stored sample (``None`` when it cannot be read)."""
+    if not row:
+        return None
     text = str(row.get("ts_iso", "") or "").strip()
     if not text:
         return None
@@ -393,6 +396,17 @@ def _row_ts(row: Dict[str, str]) -> Optional[float]:
         return time.mktime(time.strptime(text[:19], "%Y-%m-%dT%H:%M:%S"))
     except ValueError:
         return None
+
+
+#: The capture of an entry is taken *after* the alert was written to the
+#: journal, so the sample of an alert is a little later than the alert itself.
+#: This is how much later it may be and still belong to that alert.
+ENTRY_MATCH_WINDOW_S = 300.0
+
+#: The take profit of a position is booked later - the position lives until the
+#: contract expires.  This is how long after the entry the exit sample may be
+#: and still belong to that position.
+EXIT_MATCH_WINDOW_S = 7200.0
 
 
 class DepthIndex:
@@ -421,35 +435,82 @@ class DepthIndex:
         return [row for row in rows if str(row.get("event", "") or "").strip().lower() == event]
 
     def entry_for(self, ticker: str, ts: Optional[float]) -> Optional[Dict[str, str]]:
-        """The last entry sample at or before the alert."""
-        return self._pick(self._candidates(ticker, EVENT_ENTRY), ts, prefer="before")
-
-    def exit_for(self, ticker: str, ts: Optional[float]) -> Optional[Dict[str, str]]:
         """
-        The exit sample of that ticker.
+        The entry sample of the alert that fired at ``ts``.
+
+        The capture is taken *after* the alert was written to the journal, so
+        the sample of an alert is a little later than the alert itself: the
+        first sample at or after the alert is the one that belongs to it.
+        When there is none - the capture was off or failed - the answer is
+        ``None``: a sample of an earlier alert of the same ticker would be a
+        different book.
+        """
+        return self._pick(
+            self._candidates(ticker, EVENT_ENTRY),
+            ts,
+            window=ENTRY_MATCH_WINDOW_S,
+        )
+
+    def exit_for(
+        self,
+        ticker: str,
+        ts: Optional[float],
+        after: Optional[float] = None,
+    ) -> Optional[Dict[str, str]]:
+        """
+        The exit sample of the position of that alert.
 
         The journal does not record when a take profit was booked, so the
-        closest exit sample of the ticker is used.
+        sample is looked up from the time of the *entry* sample of the same
+        alert (``after``): the exit sample of a position is the first exit
+        sample of that ticker at or after the entry.  Without the anchor the
+        closest exit sample of the ticker would be used, which pairs the wrong
+        exit with the wrong alert when a ticker is alerted more than once.
         """
-        return self._pick(self._candidates(ticker, EVENT_EXIT), ts, prefer="nearest")
+        anchor = after if after is not None else ts
+        return self._pick(
+            self._candidates(ticker, EVENT_EXIT),
+            anchor,
+            window=EXIT_MATCH_WINDOW_S,
+        )
+
+    @staticmethod
+    def _sorted(rows: Sequence[Dict[str, str]]) -> List[Dict[str, str]]:
+        """The samples of one kind, oldest first."""
+
+        def _key(row: Dict[str, str]) -> Tuple[int, float]:
+            value = row_ts(row)
+            return (0, value) if value is not None else (1, 0.0)
+
+        return sorted(rows, key=_key)
 
     @staticmethod
     def _pick(
         rows: Sequence[Dict[str, str]],
         ts: Optional[float],
-        prefer: str = "before",
+        window: float = ENTRY_MATCH_WINDOW_S,
     ) -> Optional[Dict[str, str]]:
-        if not rows:
+        """
+        The sample that belongs to the moment ``ts``.
+
+        The sample of an alert is taken *after* the alert, so the sample that
+        belongs to the moment is the first one at or after it - inside the
+        window.  When there is none, ``None`` is returned: a sample of an
+        earlier alert of the same ticker would be a different book, and
+        calling it the book of this alert would be a wrong answer that looks
+        right.
+        """
+        ordered = DepthIndex._sorted(rows)
+        if not ordered:
             return None
         if ts is None:
-            return rows[-1]
-        before = [row for row in rows if (_row_ts(row) or 0.0) <= ts]
-        if before:
-            return before[-1]
-        if prefer == "before":
-            return None
-        # Nothing before the alert: the first sample of the ticker.
-        return rows[0]
+            return ordered[0]
+        after = [
+            row
+            for row in ordered
+            if (value := row_ts(row)) is not None and ts <= value <= ts + window
+        ]
+        return after[0] if after else None
 
 
 def row_sample(

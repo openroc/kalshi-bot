@@ -57,7 +57,7 @@ import asyncio
 import csv
 import json
 import sys
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
@@ -79,6 +79,26 @@ def _num(value: Any) -> Optional[float]:
             return None
         return float(text)
     except (TypeError, ValueError):
+        return None
+
+
+def _dec(value: Any) -> Optional[Decimal]:
+    """
+    Parse a price out of a journal cell as a Decimal.
+
+    The books of these markets have a sub-cent tick, so a price of 45.20c is
+    not 45c - and half a cent is enough to turn a "fillable" exit into a
+    "not fillable" one.  The prices that are compared against the depth are
+    therefore never rounded to a whole cent.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        text = str(value).strip()
+        if not text:
+            return None
+        return Decimal(text)
+    except (InvalidOperation, TypeError, ValueError, ArithmeticError):
         return None
 
 
@@ -288,8 +308,17 @@ def depth_samples(
     ticker = str(row.get("ticker", "") or "").strip()
     ts = _row_ts(row)
     try:
+        from .depth import row_ts as depth_row_ts
+
         entry = depth_index.entry_for(ticker, ts)
-        exit_sample = depth_index.exit_for(ticker, ts)
+        # The exit sample is looked up from the entry sample of the *same*
+        # alert: the exit of a position is booked after its entry, and a
+        # ticker that is alerted twice has two entries and two exits.
+        anchor = depth_row_ts(entry) if entry is not None else None
+        try:
+            exit_sample = depth_index.exit_for(ticker, ts, after=anchor)
+        except TypeError:
+            exit_sample = depth_index.exit_for(ticker, ts)
     except Exception:  # noqa: BLE001 - a broken sidecar must not break the report
         return None, None
     return entry, exit_sample
@@ -332,14 +361,15 @@ def depth_columns(
     verdict = "not_applicable"
     note = "the contract was settled at the expiry - there is no exit to fill."
     if outcome == "tp":
-        # The exit was booked at the target price of the alert.
-        required = _num(row.get("tp_target_cents"))
+        # The exit was booked at the target price of the alert.  The price
+        # keeps its sub-cent tick: a target of 45.20c is not 45c.
+        required = _dec(row.get("tp_target_cents"))
         if required is None:
-            required = _num(row.get("odds_at_tp"))
+            required = _dec(row.get("odds_at_tp"))
         fill = _provenance.FillModel(
             model=_provenance.FILL_MODEL_TP_OBSERVED,
             price_source="target",
-            price_cents=None if required is None else int(required),
+            price_cents=required,
             depth_verified=False,
             note="",
         )

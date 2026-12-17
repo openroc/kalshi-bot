@@ -237,3 +237,58 @@ def test_the_cli_replays_a_journal(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "blocked by a limit" in out
     assert "max_trade_cents" in out
+
+
+# ------------------------------------------------------- the day of the P/L
+
+def _local_ts(text: str) -> float:
+    """A local time as a timestamp (``2026-12-16 23:59:00``)."""
+    return time.mktime(time.strptime(text, "%Y-%m-%d %H:%M:%S"))
+
+
+def test_the_pnl_of_an_alert_before_midnight_stays_on_that_day():
+    """
+    An alert of 23:59 that closes after midnight belongs to the day it was
+    fired - the same day the bot books it on.  A replay that booked the P/L
+    at the close would move it into the next day and would not agree with the
+    bot it replays.
+    """
+    ts = _local_ts("2026-12-16 23:59:00")
+    rows = [
+        _row(alert_ts=str(ts), minutes_left="10", outcome="loss", pnl_cents="-40"),
+    ]
+    result = replay(rows, RiskLimits())
+    assert result["daily_pnl_cents"] == {"2026-12-16": -40}
+
+
+def test_the_daily_loss_limit_does_not_carry_a_loss_over_midnight():
+    """
+    The loss of an alert of 23:59 is the loss of *that* day.  It must not
+    stop the first alert of the next day: the bot never lost money on that
+    day, and a limit that trips on the loss of yesterday is not a limit of
+    today.
+    """
+    late = _local_ts("2026-12-16 23:59:00")
+    early = _local_ts("2026-12-17 00:10:00")
+    rows = [
+        _row(alert_ts=str(late), minutes_left="6", outcome="loss", pnl_cents="-40"),
+        _row(alert_ts=str(early), minutes_left="1", outcome="loss", pnl_cents="-10"),
+    ]
+    limits = RiskLimits.from_config({"max_daily_loss_cents": 30})
+    result = replay(rows, limits)
+    assert result["blocked"] == 0
+    # The loss of the late alert is on the day of the late alert.
+    assert result["daily_pnl_cents"]["2026-12-16"] == -40
+
+
+def test_a_loss_of_the_same_day_does_stop_the_next_alert():
+    """The counterpart: a loss of the day itself does trip the limit."""
+    ts = _local_ts("2026-12-16 12:00:00")
+    rows = [
+        _row(alert_ts=str(ts), minutes_left="1", outcome="loss", pnl_cents="-40"),
+        _row(alert_ts=str(ts + 120), minutes_left="1", outcome="loss", pnl_cents="-10"),
+    ]
+    limits = RiskLimits.from_config({"max_daily_loss_cents": 30})
+    result = replay(rows, limits)
+    assert result["blocked"] == 1
+    assert result["blocked_by_limit"] == {"max_daily_loss_cents": 1}

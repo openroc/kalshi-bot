@@ -38,7 +38,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 # ------------------------------------------------------------------ the fill models
 
@@ -205,7 +205,7 @@ class FillModel:
 
     model: str
     price_source: str
-    price_cents: Optional[int]
+    price_cents: Optional[Union[int, Decimal]]
     depth_verified: bool
     note: str
 
@@ -348,7 +348,7 @@ def verify_fill_against_depth(
             "available_size": size,
         }
     required = fill.price_cents
-    if required is not None and price < Decimal(required):
+    if required is not None and price < Decimal(str(required)):
         return {
             "verdict": "not_fillable",
             "reason": f"the depth was {price}c, the exit needed {required}c",

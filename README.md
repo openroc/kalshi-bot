@@ -1447,6 +1447,25 @@ task with a 5 s timeout *after* the alert was sent and the journal row was
 written.  A timeout, a 429 or a broken book means no sample - never a delayed
 alert and never a lost journal row.
 
+**How a sample is matched to an alert.**  Because the capture happens *after*
+the alert, the sample of an alert lies a little *later* than the alert itself.
+The reader therefore looks **forward**: the entry sample of an alert is the
+first entry sample of that ticker at or after the alert (within 5 minutes),
+and the exit sample is the first exit sample of that ticker at or after the
+entry sample (within 2 hours).  A ticker that is alerted twice has two
+entries and two exits, and each alert gets its own pair.  When there is no
+sample in the window the answer is "no depth" - the sample of an earlier
+alert of the same ticker is a different book and is never borrowed.
+
+**A book of a live market, without the bot.**  `scripts/probe_depth.py` picks
+an open market, reads its book, prints the top of both sides and writes one
+sample in the format of the sidecar.  It only reads:
+
+```powershell
+$env:KALSHI_PROXY="http://127.0.0.1:1080"   # only needed on a blocked network
+.\.venv\Scripts\python.exe scripts\probe_depth.py
+```
+
 **It is off by default.**  Turn it on with
 
 ```yaml
