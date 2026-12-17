@@ -400,12 +400,16 @@ def row_ts(row: Optional[Dict[str, str]]) -> Optional[float]:
 
 #: The capture of an entry is taken *after* the alert was written to the
 #: journal, so the sample of an alert is a little later than the alert itself.
-#: This is how much later it may be and still belong to that alert.
-ENTRY_MATCH_WINDOW_S = 300.0
+#: This is how much later it may be and still belong to that alert.  The
+#: window is short on purpose: a missing capture of one alert must not borrow
+#: the sample of the next alert of the same ticker.
+ENTRY_MATCH_WINDOW_S = 60.0
 
 #: The take profit of a position is booked later - the position lives until the
 #: contract expires.  This is how long after the entry the exit sample may be
-#: and still belong to that position.
+#: and still belong to that position.  The journal knows how long the position
+#: lived (``minutes_left``), and that is the bound that is used when it is
+#: there; this is the fallback for a row that does not say.
 EXIT_MATCH_WINDOW_S = 7200.0
 
 
@@ -456,6 +460,7 @@ class DepthIndex:
         ticker: str,
         ts: Optional[float],
         after: Optional[float] = None,
+        until: Optional[float] = None,
     ) -> Optional[Dict[str, str]]:
         """
         The exit sample of the position of that alert.
@@ -466,12 +471,20 @@ class DepthIndex:
         sample of that ticker at or after the entry.  Without the anchor the
         closest exit sample of the ticker would be used, which pairs the wrong
         exit with the wrong alert when a ticker is alerted more than once.
+
+        ``until`` is the moment the position could not have outlived (the
+        expiry of the contract, from ``minutes_left``).  It keeps the search
+        inside the life of the position: the exit of a *later* alert of the
+        same ticker is then not a candidate for this one.
         """
         anchor = after if after is not None else ts
+        window = EXIT_MATCH_WINDOW_S
+        if anchor is not None and until is not None and until > anchor:
+            window = min(window, until - anchor)
         return self._pick(
             self._candidates(ticker, EVENT_EXIT),
             anchor,
-            window=EXIT_MATCH_WINDOW_S,
+            window=window,
         )
 
     @staticmethod

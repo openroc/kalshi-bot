@@ -302,21 +302,34 @@ def depth_samples(
     Both are ``None`` when the depth sidecar holds nothing for that ticker -
     which is the case for every alert that was fired before the capture was
     switched on.
+
+    Only a **take profit** has an exit to fill: a contract that was settled
+    at the expiry was never sold into a book, so no exit sample is looked up
+    for it.  Looking one up would find the exit of a *later* alert of the
+    same ticker and would say that a settled contract had an exit.
     """
     if depth_index is None:
         return None, None
     ticker = str(row.get("ticker", "") or "").strip()
     ts = _row_ts(row)
+    outcome = str(row.get("outcome", "") or "").strip().lower()
     try:
         from .depth import row_ts as depth_row_ts
 
         entry = depth_index.entry_for(ticker, ts)
+        if outcome != "tp":
+            return entry, None
         # The exit sample is looked up from the entry sample of the *same*
         # alert: the exit of a position is booked after its entry, and a
         # ticker that is alerted twice has two entries and two exits.
         anchor = depth_row_ts(entry) if entry is not None else None
+        # The position could not have outlived the expiry of its contract.
+        until = None
+        minutes = _num(row.get("minutes_left"))
+        if ts is not None and minutes:
+            until = ts + minutes * 60.0 + 60.0
         try:
-            exit_sample = depth_index.exit_for(ticker, ts, after=anchor)
+            exit_sample = depth_index.exit_for(ticker, ts, after=anchor, until=until)
         except TypeError:
             exit_sample = depth_index.exit_for(ticker, ts)
     except Exception:  # noqa: BLE001 - a broken sidecar must not break the report
