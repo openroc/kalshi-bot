@@ -16,6 +16,12 @@ never touches an alert).
 **Three of the five P0 items are still open** (P0-1, P0-2, P0-5);
 `python -m k15m.readiness` says so and exits 1.
 
+**None of the six P1 items is closed.**  Three of them were built on
+2026-12-17 (P1-2 the rate limit, P1-5 the disk, P1-6 the identity of the
+machine); the other three wait for a sample that is big enough, for the
+Telegram token and for the official settlement of the live alerts.  See
+section 4a.
+
 ---
 
 ## 1. The headline numbers, and where they come from
@@ -327,6 +333,28 @@ deliberately does not have those paths, and `k15m/kalshi.py` refuses them
 ```
 
 It exits 1 while any P0 item is open - it is a gate, not a report.
+
+---
+
+## 4a. The six P1 items
+
+None of the six P1 items is closed.  Three of them were worked on
+2026-12-17 (P1-2, P1-5, P1-6), and the other three are waiting for data or
+for a secret that only the user can supply.
+
+| item | state | what was done | what is missing |
+|---|---|---|---|
+| P1-1 sample size | open | the gate is in the code: `k15m/setup_stats.py` refuses to talk about a threshold below 30 closed alerts and 3 trading days ("too small - do not tune"). The journal holds 366 closed alerts over 6 days. | the 27 alerts of the live Windows bot are still not reconciled against the official settlement, and the formal 3-day window comparison runs with the scheduled job of 2026-12-19 10:30 |
+| P1-2 latency / rate limit | **built** | a rate limited read waits and asks again: the `Retry-After` of the server is honoured (seconds and HTTP date), the wait grows exponentially when the server says nothing, one wait is never longer than 20 s and the total waiting time of one request never passes 45 s (`k15m/kalshi.py`). | the websocket still needs an API key to authenticate, and that key is the user's to add - it was not asked for and never printed |
+| P1-3 observability | open (with a documented deviation) | the settlement source of every row is known: `k15m/report.py` and `k15m/setup_stats.py` bucket the rows by it, and the provenance and reconciliation sidecars carry it as a column. | the journal keeps its 21 columns, so the settlement source lives in the sidecars and not in `logs/alerts.csv` - a deliberate deviation from the checklist.  The Telegram token is still missing, so the alerts only reach the local log |
+| P1-4 unstable take profit rule | open | `setup_stats` reports what the alerts would have done **without** the take profit (`expiry_wins`), next to the take profit result. | the sample is still too small to decide the rule; the 30 alerts / 3 days gate applies here as well |
+| P1-5 resources and disk | **built (Windows)** | the log file was already rotated; now the raw recording is rotated by size as well (`k15m/replay.py`, 64 MB by default, three segments kept).  The replay reads the rotated segments together with the live file, so nothing is lost. | the `bot.stderr.log` of the mac13 box is written by launchd, not by the bot - that one is a job of the launchd definition, and the mac13 box was not touched |
+| P1-6 two machines, one signal | **partly built** | every alert and every journal row now carries the identity of the machine it came from (`k15m/node.py`), and a machine may be told to stay quiet (`node.alert_enabled: false`) so the second box does not double every signal. | the name is written into the notes column, because the journal format may not grow; a real cross-machine de-duplication would need a shared state, which does not exist yet |
+
+The identity of the machine is **not** written into `config.yaml`: both
+machines read the same file, so an identity written down in it would give
+both the same name.  The environment variable `K15M_NODE_ID` names a
+machine; without it the hostname is used.
 
 ---
 

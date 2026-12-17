@@ -30,6 +30,7 @@ from .engine import Engine
 from .kalshi import KalshiClient, KalshiStream, MarketBook, ContractManager
 from .logbook import Logbook
 from .macro import ComexProvider, DxyProvider, EconomicCalendar
+from .node import alert_enabled, resolve_node_id
 from .pyth import PythFeed
 from .replay import (
     Recorder,
@@ -436,6 +437,14 @@ async def run_live(args: argparse.Namespace) -> int:
         # working after an upgrade instead of refusing every write.
         _rotate_stale_depth_file(depth_path)
 
+    # Which machine is this (P1-6)?  The name goes into every alert and
+    # into the notes of the journal row.  It is taken from the
+    # environment (``K15M_NODE_ID``), from ``node.id`` or from the
+    # hostname - never from the shared config.yaml, because both machines
+    # read the same config and would then have the same name.
+    node_id = resolve_node_id(config)
+    may_alert = alert_enabled(config)
+
     engine = Engine(
         config=config,
         settings=settings,
@@ -444,13 +453,32 @@ async def run_live(args: argparse.Namespace) -> int:
         dry_run=dry_run,
         depth_recorder=depth_recorder,
         archived_rows=archived_rows,
+        node_id=node_id,
+        alert_enabled=may_alert,
+    )
+    log.info(
+        "this machine is node %s%s",
+        node_id or "-",
+        "" if may_alert else " (muted: it records, but it does not alert)",
     )
 
     # The recorder can be switched on from config.yaml (logging section).
     record_path = args.record
     if not record_path and config.get("logging.record_while_live", False):
         record_path = str(config.get("logging.record_file", "logs/session.jsonl"))
-    recorder = Recorder(record_path) if record_path else None
+    # The recording is rotated by size (P1-5): a file that is never
+    # rotated fills the disk of a machine that runs for weeks.
+    record_max_mb = float(config.get("logging.record_max_mb", 64) or 64)
+    record_backups = int(config.get("logging.record_backups", 3) or 3)
+    recorder = (
+        Recorder(
+            record_path,
+            max_bytes=int(record_max_mb * 1024 * 1024),
+            max_backups=record_backups,
+        )
+        if record_path
+        else None
+    )
 
     async with aiohttp.ClientSession() as session:
         # ---------------- Pyth feeds ---------------------------------
@@ -536,10 +564,11 @@ async def run_live(args: argparse.Namespace) -> int:
         # ---------------- telegram commands --------------------------
         if telegram:
             await telegram.start_polling(build_command_handler(engine, config, settings, logbook))
-            if not dry_run:
+            if not dry_run and may_alert:
                 await telegram.send(
                     "🟢 <b>kalshi15m-alerts is online.</b>\n"
                     "Alerts only - the bot never places trades.\n"
+                    f"Node: {node_id}\n"
                     "/status for the current setup, /help for commands."
                 )
 

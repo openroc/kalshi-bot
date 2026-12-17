@@ -972,6 +972,10 @@ default).
 | `<asset>.setups.<setup>.stop_loss_pct` | The same level as a percentage of the entry price (e.g. `30` = 30 % below the entry). `stop_loss_cents` wins when both are set. `stop_loss_pct` is a percentage **of the entry price**, not of the contract value (see 4). |
 | `depth.enabled` | Capture the order book depth around every entry and every take profit (see 7.9). Off by default in the code - a missing key and `false` mean the same thing. **On in the shipped config since 2026-12-17.** |
 | `depth.csv` | Where the depth samples go (default `logs/depth.csv`). |
+| `logging.record_max_mb` | The raw recording is rotated when it grows past this size (default **64** MB, see 7.11). `0` = never rotate. |
+| `logging.record_backups` | How many rotated segments are kept next to the live recording file (default **3**). The oldest one is deleted. |
+| `node.id` | The name of this machine in the alerts and in the notes of the journal (see 7.11). **Do not write it into the shared `config.yaml`** - both machines read the same file and would then have the same name. Use the environment variable `K15M_NODE_ID` instead. |
+| `node.alert_enabled` | `false` lets this machine record and measure but send no Telegram alert - the way to stop the second box from doubling every signal (see 7.11). `true` (the default) sends everything. |
 
 ### Adding another 15-minute series (SPX, WTI, copper, …)
 
@@ -1605,6 +1609,60 @@ exposure that blocks new alerts for a position nobody holds.  The rows of the
 
 ---
 
+### 7.11 Three things that keep two machines and a busy afternoon alive (P1)
+
+The bot reads the same markets from two machines and shares one rate limit
+with whoever else sits behind the same exit IP.  Three things were hardened
+for that.
+
+**A rate limited read waits instead of giving up (P1-2).**  When Kalshi
+answers `429 Too Many Requests`, the client used to log a line and return
+nothing - the read was simply lost.  Now it waits and asks again:
+
+* the `Retry-After` of the server is honoured - as a number of seconds
+  (`"5"`) and as an HTTP date (`"Wed, 21 Oct 2015 07:28:00 GMT"`);
+* when the server says nothing, the wait grows exponentially (1 s, 2 s, 4 s);
+* a single wait is never longer than 20 s and the total waiting time of one
+  request never passes 45 s - a busy afternoon slows the reads down, it does
+  not block the alert loop;
+* after three retries the read gives up, exactly as before.
+
+The wait is a plain `asyncio.sleep`, so a shutdown cancels it at once.
+
+**The raw recording is rotated by size (P1-5).**  `logs/session.jsonl` grew
+without a limit - the mac13 box reached 362 MB in a few days.  It is now
+rotated when it passes `logging.record_max_mb` (64 MB): the live file is
+moved aside to `logs/session.jsonl.<YYYYmmdd-HHMMSS>` and a new one is
+started.  The old segments are **not** thrown away: `logging.record_backups`
+(default 3) of them are kept, and the replay reads all of them together, in
+the order they were written.  A replay of a rotated recording therefore sees
+the whole session, not only its newest part.
+
+**The machine says who it is (P1-6).**  Both boxes fire the same signal, so
+the trader has to know which one an alert came from.  The journal has no
+column for that (its format is fixed at 21 columns), so the identity is
+written **into the notes column, appended at the end** - the reason of the
+alert stays in front, where the settlement and the report read it - and into
+the alert text as `Node: <name>`.
+
+The name comes from, in this order:
+
+1. the environment variable `K15M_NODE_ID` - the way to name a machine
+   without touching the shared `config.yaml`;
+2. `node.id` in the configuration, for a machine that runs with its own
+   config file;
+3. the hostname of the machine, shortened and hashed (`mac-13-a1b2c3`).
+
+The hostname is the default on purpose: `config.yaml` is shared, so an
+identity written down in it would give both machines the same name.
+
+To stop the second box from doubling every signal, set
+`node.alert_enabled: false` in **its own** configuration: that machine keeps
+recording and measuring, but sends no alert.  The limits of 7.10 count per
+machine, so the two boxes may together advise more than one machine would.
+
+---
+
 ## 8. Run it 24/7 on a VPS
 
 Pick one of the three hosts below – all of them run Ubuntu 24.04 and the
@@ -1771,6 +1829,8 @@ k15m/
   tune_dip_tp.py    read-only counterfactual for the dip take profit
   archive.py        splits the journal into eras (old rows -> archive file)
   reclaim.py        re-adopts the alerts a restart left open in the journal
+  depth.py          the order book depth sidecar (the fill behind a price)
+  node.py           the identity of this machine (P1-6) and the mute switch
   bootstrap.py      environment bootstrap (SSL_CERT_FILE before aiohttp)
   main.py           CLI (live / paper / replay / demo / probe)
 scripts/
@@ -1821,4 +1881,10 @@ The short version:
   2026-12-17 (40c / 40c / 100c / 150c / 100, measured in-sample on 366
   closed alerts over 6 trading days - see 7.10);
 * `python -m k15m.readiness` is the gate: it lists the ten requirements and
-  exits 1 while any of them is open.
+  exits 1 while any of them is open;
+* the six P1 items of the same review are **not closed** either: a rate
+  limited read now waits instead of giving up, the raw recording is rotated
+  by size, and every alert says which machine it came from - the rest waits
+  for a sample that is big enough, for the Telegram token and for the
+  official settlement of the live alerts (see 7.11 and
+  [docs/live-trading-plan.md](docs/live-trading-plan.md)).

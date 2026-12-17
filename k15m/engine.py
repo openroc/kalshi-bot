@@ -39,6 +39,7 @@ from .filters import FilterInputs, evaluate_all
 from .indicators import PriceSeries, correlation, trend_from_bars
 from .kalshi import Contract, parse_contract
 from .logbook import OFFICIAL_RESULT_NOTE, OFFICIAL_SETTLEMENT_MARKER, Logbook
+from .node import node_tag
 from .reclaim import alert_fields, official_outcome, ticker_close_time, unsettled_rows
 from .risk import RiskBook, RiskLimits
 from .settings_store import SETTING_ALIASES
@@ -176,6 +177,8 @@ class Engine:
         clock=time.time,
         depth_recorder: Optional[Any] = None,
         archived_rows: Optional[Sequence[Dict[str, str]]] = None,
+        node_id: str = "",
+        alert_enabled: bool = True,
     ) -> None:
         self.config = config
         self.settings = settings
@@ -199,6 +202,14 @@ class Engine:
         self.feeds: Dict[str, Any] = feeds if feeds is not None else {}
         self.dry_run = dry_run
         self.clock = clock
+        # Which machine is this (P1-6)?  The identity travels into the
+        # alert text and into the notes of the journal row, so a trader
+        # can tell which box fired a signal - and so that two boxes do
+        # not look like one.
+        self.node_id = node_id or ""
+        # A machine that is told to stay quiet records everything but
+        # sends nothing, so the second box does not double every signal.
+        self.alert_enabled = bool(alert_enabled)
         # Live mode freezes the prices of a pass before it evaluates the
         # setups, so the recording holds exactly the numbers the decision
         # was made on.  A replay gets those numbers from the tick marker
@@ -795,7 +806,7 @@ class Engine:
         price = f"{candidate.price_at_alert:.4f}" if candidate.price_at_alert is not None else "n/a"
         minutes = f"{candidate.minutes_left:.1f}" if candidate.minutes_left is not None else "n/a"
         max_entry = candidate.max_entry
-        return (
+        body = (
             f"<b>[{label}]</b> {setup_label}\n"
             f"Ticker: <code>{contract.ticker}</code>\n"
             f"Target price: {target}\n"
@@ -806,6 +817,10 @@ class Engine:
             f"Underlying: {price}\n"
             f"{reasons}"
         )
+        if self.node_id:
+            # Which box fired this (P1-6) - two boxes run the same rules.
+            body += f"\nNode: {html.escape(self.node_id)}"
+        return body
 
     def format_tp_hit(self, alert: ActiveAlert, hit_ask: int) -> str:
         label = self.asset_label(alert.asset)
@@ -821,6 +836,11 @@ class Engine:
     async def _send(self, text: str) -> None:
         if self.dry_run:
             log.info("[dry-run] %s", text)
+            return
+        if not self.alert_enabled:
+            # This box is muted (P1-6): it records and measures, but the
+            # other box already sends the same signal.
+            log.info("[node %s muted] %s", self.node_id or "?", text.replace("\n", " "))
             return
         if self.telegram is None:
             log.info("[no-telegram] %s", text)
@@ -1339,6 +1359,14 @@ class Engine:
 
         tp_target = candidate.tp_target
         tp_cents = candidate.take_profit_cents
+        # The notes carry the reason of the alert - and, appended at the
+        # end, the machine that fired it (P1-6).  The journal has no
+        # column for that, and the markers the settlement looks for must
+        # stay in front.
+        base_notes = "; ".join(candidate.reasons)
+        tag = node_tag(self.node_id)
+        if tag:
+            base_notes = f"{base_notes}; {tag}" if base_notes else tag
         alert = ActiveAlert(
             key=key,
             asset=asset,
@@ -1353,7 +1381,7 @@ class Engine:
             close_time=contract.close_time,
             alerted_ts=now,
             minutes_left=candidate.minutes_left,
-            notes="; ".join(candidate.reasons),
+            notes=base_notes,
         )
         self._active[key] = alert
 

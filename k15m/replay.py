@@ -70,7 +70,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import random
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
@@ -88,6 +90,47 @@ WINDOWS = (45.0, 60.0)
 
 
 # ------------------------------------------------------------------ record
+#: The recorder rotates its file when it grows past this size (64 MB).  A
+#: recording that is never rotated fills the disk of a machine that runs
+#: for months - the mac13 box reached 362 MB in a few days.
+RECORD_MAX_BYTES = 64 * 1024 * 1024
+#: How many rotated segments are kept next to the live file.  Older ones
+#: are deleted.
+RECORD_MAX_BACKUPS = 3
+#: The name of a rotated segment: "<file>.<YYYYmmdd-HHMMSS>".
+_SEGMENT_SUFFIX = re.compile(r"\.\d{8}-\d{6}(-\d+)?$")
+
+
+def record_segments(path: str | Path) -> List[Path]:
+    """
+    The rotated segments of a recording, oldest first.
+
+    A rotation moves the live file aside to ``<file>.<stamp>`` and starts a
+    new one, so the segments of a recording are the live file plus the
+    files next to it whose name carries a rotation stamp.  The replay has
+    to read all of them - otherwise the oldest part of a recording would
+    be invisible and the replay would start in the middle of a session.
+    """
+    p = Path(path)
+    segments = [p]
+    parent = p.parent
+    if parent.is_dir():
+        for candidate in parent.glob(p.name + ".*"):
+            if candidate.is_file() and _SEGMENT_SUFFIX.search(candidate.name):
+                segments.append(candidate)
+    # The stamp sorts chronologically; the live file has no stamp and is
+    # the newest one - it comes last.
+    def _stamp_of(segment: Path) -> str:
+        match = _SEGMENT_SUFFIX.search(segment.name)
+        return match.group(0)[1:] if match else ""
+
+    rotated = sorted(
+        (s for s in segments if s != p),
+        key=_stamp_of,
+    )
+    return rotated + [p]
+
+
 class Recorder:
     """
     Append-only JSONL writer for the raw feed.
@@ -102,6 +145,12 @@ class Recorder:
       changed**.  The loop runs every second, but a quote moves a few
       times a minute, so the recorded file stays in the tens of MB/day.
 
+    A third thing keeps the *disk* usable (P1-5): the file is **rotated
+    by size**.  When it grows past ``max_bytes`` it is moved aside to
+    ``<file>.<stamp>`` and a new one is started; the old segments are
+    replayed together with the live file (see ``record_segments``), so
+    the rotation does not throw any recording away.
+
     Every line carries the wall-clock time it was written (``ts``).  The
     times the decision logic cares about travel next to it: ``price_ts``
     for a price, ``eval_ts`` for an evaluation pass.
@@ -110,14 +159,71 @@ class Recorder:
     #: One price tick per asset and second is enough for a replay.
     PYTH_MIN_INTERVAL_S = 1.0
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        max_bytes: int = RECORD_MAX_BYTES,
+        max_backups: int = RECORD_MAX_BACKUPS,
+    ) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.max_bytes = int(max_bytes) if max_bytes and int(max_bytes) > 0 else 0
+        self.max_backups = int(max_backups) if max_backups and int(max_backups) > 0 else 0
         self._fh = self.path.open("a", encoding="utf-8")
         self._count = 0
         self._last_pyth_ts: Dict[str, float] = {}
         self._last_market: Dict[str, tuple] = {}
         self._last_write_ts = 0.0
+
+    def _rotate(self) -> None:
+        """
+        Move the live file aside and start a new one.
+
+        The old file keeps its content - it is only renamed, so nothing is
+        lost.  The name carries the time of the rotation, which sorts the
+        segments chronologically.
+        """
+        try:
+            self._fh.flush()
+            self._fh.close()
+        except OSError:
+            pass
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+        target = self.path.with_name(f"{self.path.name}.{stamp}")
+        counter = 1
+        while target.exists():
+            target = self.path.with_name(f"{self.path.name}.{stamp}-{counter}")
+            counter += 1
+        try:
+            os.replace(self.path, target)
+        except OSError as exc:
+            log.warning("could not rotate the recording %s: %s", self.path, exc)
+        # A new file starts with the timestamps of the old one - the clock
+        # must not go backwards over a rotation.
+        self._fh = self.path.open("a", encoding="utf-8")
+        self._prune_segments()
+
+    def _prune_segments(self) -> None:
+        """Keep only the newest ``max_backups`` segments next to the file."""
+        if self.max_backups <= 0:
+            return
+        segments = [s for s in record_segments(self.path) if s != self.path]
+        for old in segments[: max(0, len(segments) - self.max_backups)]:
+            try:
+                old.unlink()
+            except OSError as exc:
+                log.warning("could not remove the old recording %s: %s", old, exc)
+
+    def _maybe_rotate(self) -> None:
+        """Rotate when the live file grew past the limit."""
+        if self.max_bytes <= 0:
+            return
+        try:
+            size = self._fh.tell()
+        except OSError:
+            return
+        if size >= self.max_bytes:
+            self._rotate()
 
     def _now(self) -> float:
         """
@@ -147,6 +253,7 @@ class Recorder:
         return round(self._now(), 6)
 
     def write(self, event: Dict[str, Any]) -> None:
+        self._maybe_rotate()
         self._fh.write(json.dumps(event, separators=(",", ":")) + "\n")
         self._count += 1
         if self._count % 100 == 0:
@@ -280,22 +387,31 @@ class Recorder:
 
 # ------------------------------------------------------------------ replay
 def load_events(path: str | Path) -> List[Dict[str, Any]]:
-    """Read a recorded session file into a list of events sorted by time."""
+    """
+    Read a recorded session file into a list of events sorted by time.
+
+    A recording that was rotated by size is spread over several files (the
+    live file plus the segments next to it).  All of them are read, so a
+    replay sees the whole session and not only its newest part.
+    """
     events: List[Dict[str, Any]] = []
     p = Path(path)
-    if not p.exists():
+    if not p.exists() and not [s for s in record_segments(p) if s.exists()]:
         raise FileNotFoundError(f"replay file not found: {p}")
-    with p.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(event, dict):
-                events.append(event)
+    for segment in record_segments(p):
+        if not segment.exists():
+            continue
+        with segment.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(event, dict):
+                    events.append(event)
     events.sort(key=lambda e: float(e.get("ts", 0)))
     return events
 

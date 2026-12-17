@@ -34,6 +34,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Optional, Set
 
 # MUST come before "import aiohttp": aiohttp freezes its SSL context at
@@ -122,6 +123,48 @@ def describe_transport_error(exc: BaseException) -> str:
     if "name or service not known" in text or "getaddrinfo" in text:
         return "DNS lookup failed for the Kalshi host (blocked DNS? try a VPS or set kalshi.proxy)"
     return raw
+
+
+#: How often a rate limited read is retried before the request is given up
+#: on.  Both machines share one quota per exit IP, so a 429 is ordinary
+#: traffic on a busy afternoon, not a broken installation.
+RATE_LIMIT_MAX_RETRIES = 3
+#: The first backoff.  Every further attempt doubles it.
+RATE_LIMIT_BASE_DELAY_S = 1.0
+#: The ceiling of a single backoff - the server may ask for more, but a
+#: read that waits a minute is worse than a read that gives up.
+RATE_LIMIT_MAX_DELAY_S = 20.0
+#: The ceiling of the total time one request may spend waiting.  A caller
+#: of ``_get`` must not be blocked for minutes.
+RATE_LIMIT_TOTAL_BUDGET_S = 45.0
+
+
+def parse_retry_after(value: Optional[str]) -> Optional[float]:
+    """
+    Read the ``Retry-After`` header of a 429 answer.
+
+    The header holds either a number of seconds ("5") or an HTTP date
+    ("Wed, 21 Oct 2015 07:28:00 GMT").  Both are read; anything else is
+    ignored (``None``), and the caller falls back to its own backoff.
+    """
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    try:
+        seconds = float(raw)
+    except ValueError:
+        pass
+    else:
+        return max(0.0, seconds)
+    try:
+        when = parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0.0, when.timestamp() - time.time())
 
 
 def _assert_read_only(path: str) -> None:
@@ -482,42 +525,99 @@ class KalshiClient:
             headers.update(self.signer.headers("GET", api_path))
         return headers
 
+    def _backoff_delay(
+        self,
+        retry_after: Optional[str],
+        attempt: int,
+        waited: float,
+    ) -> Optional[float]:
+        """
+        How long to wait before the next attempt after a 429.
+
+        ``None`` means "do not try again": either the retries are used up or
+        the total waiting budget of this request is spent.  The delay never
+        exceeds the ceiling of a single backoff and never pushes the total
+        waiting time of the request past its budget.
+        """
+        if attempt >= RATE_LIMIT_MAX_RETRIES:
+            return None
+        budget = RATE_LIMIT_TOTAL_BUDGET_S - waited
+        if budget <= 0.0:
+            return None
+        asked = parse_retry_after(retry_after)
+        if asked is None:
+            asked = RATE_LIMIT_BASE_DELAY_S * (2 ** attempt)
+        delay = min(asked, RATE_LIMIT_MAX_DELAY_S, budget)
+        if delay <= 0.0:
+            return None
+        return delay
+
     async def _get(
         self,
         path: str,
         params: Optional[Dict[str, Any]] = None,
         timeout: float = 20.0,
     ) -> Dict[str, Any]:
+        """
+        A read-only GET with a bounded backoff for the rate limiter.
+
+        A 429 is not an error here: the quota is shared per exit IP and both
+        machines read the same markets.  The answer is honoured
+        (``Retry-After``, in seconds or as an HTTP date), the wait grows
+        exponentially when the server says nothing, and the total waiting
+        time of one request stays bounded - so a busy afternoon slows the
+        reads down but never blocks the alert loop for minutes.
+        """
         _assert_read_only(path)
         url = f"{self.base_url}{path}"
-        try:
-            async with self.session.get(
-                url, params=params, headers=self._headers(path),
-                timeout=aiohttp.ClientTimeout(total=timeout), proxy=self.proxy,
-            ) as resp:
-                if resp.status == 404:
-                    return {}
-                if resp.status == 429:
-                    log.warning("Kalshi rate limited (429) on %s", path)
-                    return {}
-                payload = await resp.json(content_type=None)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            # Some aiohttp errors carry an empty message - keep the type.
-            detail = describe_transport_error(exc)
-            self.last_error = detail
-            # A dead network is worth a warning - but only once a minute,
-            # otherwise the log is flooded with the same line.
-            now = time.time()
-            if (now - self._last_error_log) > 60:
-                self._last_error_log = now
-                log.warning("Kalshi GET %s failed: %s", path, detail)
-            else:
-                log.debug("Kalshi GET %s failed: %s", path, detail)
-            return {}
-        self.last_error = None
-        return payload if isinstance(payload, dict) else {}
+        attempt = 0
+        waited = 0.0
+        while True:
+            try:
+                async with self.session.get(
+                    url, params=params, headers=self._headers(path),
+                    timeout=aiohttp.ClientTimeout(total=timeout), proxy=self.proxy,
+                ) as resp:
+                    if resp.status == 404:
+                        return {}
+                    if resp.status == 429:
+                        delay = self._backoff_delay(
+                            resp.headers.get("Retry-After"), attempt, waited
+                        )
+                        if delay is None:
+                            log.warning(
+                                "Kalshi rate limited (429) on %s - giving up after "
+                                "%d attempt(s), %.1fs of waiting",
+                                path, attempt, waited,
+                            )
+                            return {}
+                        log.warning(
+                            "Kalshi rate limited (429) on %s - retrying in %.1fs "
+                            "(attempt %d of %d)",
+                            path, delay, attempt + 1, RATE_LIMIT_MAX_RETRIES,
+                        )
+                        await asyncio.sleep(delay)
+                        waited += delay
+                        attempt += 1
+                        continue
+                    payload = await resp.json(content_type=None)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                # Some aiohttp errors carry an empty message - keep the type.
+                detail = describe_transport_error(exc)
+                self.last_error = detail
+                # A dead network is worth a warning - but only once a minute,
+                # otherwise the log is flooded with the same line.
+                now = time.time()
+                if (now - self._last_error_log) > 60:
+                    self._last_error_log = now
+                    log.warning("Kalshi GET %s failed: %s", path, detail)
+                else:
+                    log.debug("Kalshi GET %s failed: %s", path, detail)
+                return {}
+            self.last_error = None
+            return payload if isinstance(payload, dict) else {}
 
     # --------------------------------------------------------- preflight
     async def preflight(self, timeout_s: float = 8.0) -> Optional[str]:

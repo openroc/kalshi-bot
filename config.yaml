@@ -1029,6 +1029,12 @@ logging:
   watch_summary_s: 60
   # Raw feed recorder (JSONL) -- feed this file to --mode replay
   record_file: "logs/session.jsonl"
+  # The recording is rotated by size (P1-5): at 64 MB the live file is moved
+  # aside to logs/session.jsonl.<stamp> and a new one is started.  The
+  # segments are replayed together, so a rotation loses nothing.
+  record_max_mb: 64
+  # How many rotated segments are kept next to the live file.
+  record_backups: 3
   # Every live start archives the rows of the previous run into
   # logs/archive/ and begins with an empty journal, so the P/L report of the
   # running bot shows the alerts of this run only.
@@ -1046,7 +1052,16 @@ logging:
   # --config other.yaml --logbook logs/replay.csv"), which is how a
   # threshold change can be tested without waiting for new live alerts.
   # The file grows continuously (measured on mac13: ~3 MB/hour, ~74 MB/day
-  # for nine assets) and lives in logs/, which is not in git.  It is not
-  # rotated - delete or move logs/session.jsonl yourself when the disk
-  # gets tight.
+  # for nine assets) and lives in logs/, which is not in git.  It is rotated
+  # by size now (see record_max_mb above) - the old segments stay and are
+  # replayed together with the live file.
   record_while_live: true
+
+# The identity of this machine (P1-6).  Leave it alone here: this file is
+# shared by the Windows box and the mac13 box, and an `id` written down in
+# it would give both of them the same name.  Name a machine with the
+# environment variable K15M_NODE_ID, or with a config file of your own.
+#
+# node:
+#   id: ""            # e.g. "win-box" / "mac-13"
+#   alert_enabled: true   # false: this machine records but sends no alert
