@@ -98,6 +98,19 @@ def _engine_with_momentum(tmp_path, config, momentum_settings):
     for asset in ("gold", "silver"):
         for setup in ("dip", "fade"):
             config.raw["assets"][asset]["setups"][setup]["enabled"] = False
+    # The risk limits of P0-4 are switched off for this test: it is about
+    # the take profit of an alert at 90c, and a 40c trade limit would
+    # simply refuse the alert before the take profit is even looked at.
+    risk = config.raw.get("risk", {}) or {}
+    for name in (
+        "max_trade_cents",
+        "max_open_exposure_cents",
+        "max_total_exposure_cents",
+        "max_daily_loss_cents",
+        "max_daily_alerts",
+    ):
+        risk[name] = 0
+    config.raw["risk"] = risk
     cfg = config.setup_cfg("gold", "momentum")
     cfg.update(momentum_settings)
     config.raw["assets"]["gold"]["setups"]["momentum"] = cfg

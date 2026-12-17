@@ -55,9 +55,27 @@ def test_the_client_still_refuses_every_trading_endpoint():
     assert readiness.trading_endpoints_are_refused() is True
 
 
-def test_every_limit_of_the_shipped_configuration_is_off():
+def test_the_shipped_configuration_has_the_decided_limits():
+    """
+    P0-4 was decided on 2026-12-17: the numbers are in config.yaml.
+
+    They were measured on 366 closed alerts over 6 trading days - that is
+    what the README and the plan document say, and this test keeps the
+    configuration from drifting away from that decision.
+    """
     limits = readiness.risk_limits()
-    assert all(value is None for value in limits.values())
+    assert limits["max_trade_cents"] == 40
+    assert limits["max_open_exposure_cents"] == 40
+    assert limits["max_total_exposure_cents"] == 100
+    assert limits["max_daily_loss_cents"] == 150
+    assert limits["max_daily_alerts"] == 100
+
+
+def test_the_risk_item_is_closed_once_the_limits_have_numbers():
+    item = _item("P0-4")
+    assert item["status"] == CLOSED
+    assert "the limits that are on" in item["evidence"]
+    assert "IN-SAMPLE" in item["caveat"]
 
 
 def test_the_report_names_the_open_items():

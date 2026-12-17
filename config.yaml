@@ -101,9 +101,49 @@ risk:
   # the alerts of that asset that are still open.  The first alert of an
   # asset always goes through, so a single position is never blocked by
   # its own size; the cap only limits the additional ones.  0 = no cap.
-  max_open_exposure_cents: 0
+  max_open_exposure_cents: 40
+
+  # ---- P0-4 risk limits -------------------------------------------
+  # Decided on 2026-12-17 from the recorded journal: 366 closed alerts over
+  # 6 trading days (2026-12-12 .. 2026-12-17).  Every number below is
+  # IN-SAMPLE - it describes what happened on those six days, it is not a
+  # claim about the next one.  The replay that produced them:
+  #   python -m k15m.risk --logbook <journal.csv> --config config.yaml
+  #
+  # A single alert may not risk more than 40c.  The largest entry of the
+  # sample was 40c, so this limit blocked nothing (35c would have blocked
+  # 19 alerts, 30c 49).
+  max_trade_cents: 40
+  # Open exposure over all assets: 100c.  The peak of the sample was 88c,
+  # so this blocked nothing (80c would have blocked 2 alerts).
+  max_total_exposure_cents: 100
+  # The daily circuit breaker: at a realized daily P/L of -150c no further
+  # alert is advised.  On the sample it blocked 47 alerts whose own P/L
+  # was -71c (they were going to lose money anyway) and it narrowed the
+  # worst day from -241c to -170c.  The day ends below -150c because the
+  # alert that trips the breaker is still open and can lose more (the
+  # worst single trade of the sample was -37c).
+  max_daily_loss_cents: 150
+  # At most 100 alerts a day.  The busiest day of the sample had 91, so
+  # this blocked nothing; a lower cap would have cost money (a cap of 80
+  # would have blocked 17 alerts that went on to win +175c).
+  max_daily_alerts: 100
+  # How many contracts one alert stands for.  One contract per alert is
+  # the paper model of the bot; the stake of an alert is its entry price
+  # times this number.
+  contracts_per_alert: 1
   # Only fire alerts when the contract has traded at least this many contracts.
   min_contract_volume: 0
+
+# ---------------------------------------------------------------------
+# The depth of the book around every entry and every take profit (P0-1).
+# It is written to its own file and never touches the journal, and it
+# never delays an alert: the capture runs in the background after the
+# alert was sent and the journal row was written.
+# ---------------------------------------------------------------------
+depth:
+  enabled: true
+  csv: "logs/depth.csv"
 
 # ---------------------------------------------------------------------
 # Health messages (a dead price feed, a market feed without a contract).

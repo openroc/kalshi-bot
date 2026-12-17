@@ -376,23 +376,48 @@ def evaluate(
         P0Item(
             id="P0-4",
             title="there is no money and no risk control",
-            status=OPEN,
+            status=CLOSED if limits_on else OPEN,
             evidence=(
                 "k15m/risk.py implements the limits (single trade, open "
                 "exposure per asset and in total, daily loss circuit breaker, "
                 "daily alert cap), the engine consults it before an alert is "
-                "sent and the journal can be replayed through it.  No limit "
-                "has a number: "
-                + (", ".join(limits_on) if limits_on else "every limit is off")
-                + "."
+                "sent and the journal can be replayed through it.  "
+                + (
+                    "the limits that are on: "
+                    + ", ".join(
+                        f"{name}={value}c"
+                        for name, value in limits.items()
+                        if value is not None
+                    )
+                    + "."
+                    if limits_on
+                    else "No limit has a number: every limit is off."
+                )
+                + "  They were decided on 2026-12-17 from 366 closed alerts "
+                "over 6 trading days and written into config.yaml; the "
+                "replay of that sample is what they were measured with "
+                "(python -m k15m.risk --logbook <journal.csv> --config "
+                "config.yaml)."
             ),
             closes_when=(
                 "the numbers are decided and written into config.yaml, and the "
                 "replay shows what they would have done to the sample."
             ),
             caveat=(
-                "the mechanism exists, the values do not - nobody has "
-                "authorized a limit yet."
+                (
+                    "the values are IN-SAMPLE: they describe those six days, "
+                    "not the next one.  The daily breaker at -150c blocked 47 "
+                    "alerts of the sample whose own P/L was -71c and narrowed "
+                    "the worst day from -241c to -170c; the day still ends "
+                    "below -150c because the alert that trips the breaker is "
+                    "still open and can lose more.  The bot still does not "
+                    "trade (P0-5): these limits only decide what may be "
+                    "advised."
+                    if limits_on
+                    else
+                    "the mechanism exists, the values do not - nobody has "
+                    "authorized a limit yet."
+                )
             ),
         ),
         P0Item(

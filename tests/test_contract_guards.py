@@ -123,11 +123,18 @@ def _evaluators(monkeypatch, entries=None):
 
 
 # --------------------------------------------------------------- the basics
-def test_the_guards_are_off_by_default(config):
-    """config.yaml ships both guards switched off."""
+def test_the_shipped_contract_guards(config):
+    """
+    The guards that belong to the contract itself are still off.
+
+    The risk limits of P0-4 are on since 2026-12-17, but they are a
+    different thing: they limit the *size* of the book, not the number of
+    setups that may alert on one contract.
+    """
     risk = config.get("risk", {}) or {}
     assert risk.get("one_setup_per_contract", False) is False
-    assert int(risk.get("max_open_exposure_cents", 0)) == 0
+    # The exposure cap of P0-4: 40c per asset.
+    assert int(risk.get("max_open_exposure_cents", 0)) == 40
 
 
 def test_two_setups_may_stack_on_one_contract_by_default(config, tmp_path, monkeypatch):
