@@ -49,6 +49,16 @@ log = logging.getLogger("k15m.kalshi")
 
 FORBIDDEN_PATH_FRAGMENTS = ("order", "portfolio", "cancel", "fcm", "create_batch")
 
+#: The read-only endpoints that the guard lets through although their path
+#: holds a forbidden word.  ``GET /markets/{ticker}/orderbook`` is market
+#: *data* - the depth of the book - and not a trading endpoint; without it the
+#: size behind a price is unknown and no fill can be checked (P0-1).  Every
+#: other path that holds "order" (the orders, the batch order, the portfolio)
+#: is still refused.
+READ_ONLY_ALLOWED_PATHS = (
+    re.compile(r"^/markets/[^/]+/orderbook$"),
+)
+
 
 class ReadOnlyViolation(RuntimeError):
     """Raised if something ever tries to hit a non read-only Kalshi endpoint."""
@@ -116,6 +126,9 @@ def describe_transport_error(exc: BaseException) -> str:
 
 def _assert_read_only(path: str) -> None:
     lowered = path.lower()
+    for pattern in READ_ONLY_ALLOWED_PATHS:
+        if pattern.match(lowered):
+            return
     for fragment in FORBIDDEN_PATH_FRAGMENTS:
         if fragment in lowered:
             raise ReadOnlyViolation(f"refusing to call non read-only Kalshi endpoint: {path!r}")
@@ -469,13 +482,18 @@ class KalshiClient:
             headers.update(self.signer.headers("GET", api_path))
         return headers
 
-    async def _get(self, path: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    async def _get(
+        self,
+        path: str,
+        params: Optional[Dict[str, Any]] = None,
+        timeout: float = 20.0,
+    ) -> Dict[str, Any]:
         _assert_read_only(path)
         url = f"{self.base_url}{path}"
         try:
             async with self.session.get(
                 url, params=params, headers=self._headers(path),
-                timeout=aiohttp.ClientTimeout(total=20), proxy=self.proxy,
+                timeout=aiohttp.ClientTimeout(total=timeout), proxy=self.proxy,
             ) as resp:
                 if resp.status == 404:
                     return {}
@@ -539,6 +557,20 @@ class KalshiClient:
     async def get_market(self, ticker: str) -> Dict[str, Any]:
         payload = await self._get(f"/markets/{ticker}")
         return payload.get("market") or {}
+
+    async def get_orderbook(self, ticker: str, timeout: float = 5.0) -> Dict[str, Any]:
+        """
+        The order book of one market (read only).
+
+        This is the depth of the book - the size behind every price - and it
+        is the only way to tell afterwards whether a fill at a price was
+        possible (P0-1).  It is the one read-only endpoint whose path holds
+        the word "order"; every trading endpoint is still refused.
+
+        An empty answer means "nothing to say": a 404, a 429 or a body that
+        is not a book.  The caller treats that as a missing measurement.
+        """
+        return await self._get(f"/markets/{ticker}/orderbook", timeout=timeout)
 
     async def get_events(self, series_ticker: str, status: str = "open", limit: int = 50) -> List[Dict[str, Any]]:
         payload = await self._get("/events", {"series_ticker": series_ticker, "status": status, "limit": limit})

@@ -18,12 +18,16 @@ to).
 
 **How was the take profit filled?**  It was not filled - it was *modelled*.
 The journal books a take profit at exactly the target price the alert asked
-for, whenever the bot saw an ask at or above the target.  The recorder writes
-the top of the book (``yes_bid`` / ``yes_ask`` / ``no_bid`` / ``no_ask`` and
-the volume) but **not the depth**, so there is no record of how much size was
-available at the target price.  A take profit is therefore a model fill: the
-assumption is that one contract could have been bought or sold at the target
-price, and nothing in the recorded data can confirm or refute that.
+for, whenever the bot saw an ask at or above the target.  The alert journal
+writes the top of the book (``yes_bid`` / ``yes_ask`` / ``no_bid`` /
+``no_ask`` and the volume) but **not the depth**, so there is no record of how
+much size was available at the target price.  A take profit is therefore a
+model fill: the assumption is that one contract could have been bought or sold
+at the target price, and nothing in the recorded data can confirm or refute
+that.  Since the depth capture (:mod:`k15m.depth`) the book is read around
+every entry and every take profit into its own sidecar file, so the question
+can be answered for the alerts of the future - the alerts of the past keep
+their unknown verdict.
 
 This module makes both facts explicit and machine readable instead of
 leaving them buried in the P/L.  It does not change the journal format, does
@@ -33,6 +37,7 @@ not talk to Kalshi and does not trade.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, Dict, List, Optional, Sequence
 
 # ------------------------------------------------------------------ the fill models
@@ -55,9 +60,10 @@ FILL_MODEL_OPEN = "still_open"
 
 TP_FILL_NOTE = (
     "model fill - the journal books the exit at the target price.  The "
-    "recorder keeps the top of the book but not the depth, so the size that "
+    "alert journal keeps the top of the book but no depth, so the size that "
     "was available at the target price is unknown and the fill cannot be "
-    "verified."
+    "verified there; the depth of the alerts fired from now on is written to "
+    "the sidecar (k15m/depth.py)."
 )
 
 SETTLED_FILL_NOTE = (
@@ -219,6 +225,19 @@ def _int(value: Any) -> Optional[int]:
         return None
 
 
+def _dec(value: Any) -> Optional[Decimal]:
+    """A number as a Decimal - the depth carries sub-cent prices."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        text = str(value).strip()
+        if not text:
+            return None
+        return Decimal(text)
+    except (TypeError, ValueError, ArithmeticError):
+        return None
+
+
 def classify_fill(row: Dict[str, str]) -> FillModel:
     """
     Classify how the outcome of a journal row was produced.
@@ -262,14 +281,31 @@ def classify_fill(row: Dict[str, str]) -> FillModel:
     )
 
 
-#: Does the recorder write the order book depth?  It does not: the ``market``
-#: record holds the top of the book and the volume, but no levels.
+#: Does the recorder write the order book depth into the alert journal?  It
+#: does not: the ``market`` record holds the top of the book and the volume,
+#: but no levels.  The journal keeps its 21 columns on purpose, so the depth
+#: lives in its own sidecar file (see :mod:`k15m.depth`).
 DEPTH_RECORDED = False
 
 DEPTH_REASON = (
     "the recorder writes yes_bid/yes_ask/no_bid/no_ask and the volume, but no "
     "order book levels - there is no record of the size that was available at "
     "the take profit price"
+)
+
+#: Is the depth captured at all?  Yes - since the depth capture was added the
+#: book is read around every entry and every take profit and written to its
+#: own file (k15m/depth.py).  What is still missing is the depth *of the past*:
+#: the alerts that were fired before the capture existed have none, and the
+#: take profit is still booked from the target price.
+DEPTH_SIDECAR = True
+
+DEPTH_SIDECAR_NOTE = (
+    "the depth of the book is captured in a sidecar file (k15m/depth.py, "
+    "logs/depth.csv) around every entry and every take profit.  The journal "
+    "keeps its 21 columns, so the alerts of the past have no depth at all and "
+    "the take profit is still booked from the target price - the fill is a "
+    "model fill until the exit is booked from the depth itself."
 )
 
 
@@ -286,6 +322,10 @@ def verify_fill_against_depth(
 
         {"price_cents": 26, "size": 3}
 
+    The prices are read as :class:`decimal.Decimal`: the books of these markets
+    have a sub-cent tick, so a price of 26.40c is not 26c.  The sizes are the
+    number of contracts and may be fractional as well.
+
     The verdict is one of:
 
     * ``fillable`` - there was size at (at least) the price of the exit;
@@ -299,8 +339,8 @@ def verify_fill_against_depth(
             "reason": DEPTH_REASON,
             "available_size": None,
         }
-    price = _int(depth.get("price_cents"))
-    size = _int(depth.get("size"))
+    price = _dec(depth.get("price_cents"))
+    size = _dec(depth.get("size"))
     if price is None or size is None:
         return {
             "verdict": "unknown",
@@ -308,13 +348,13 @@ def verify_fill_against_depth(
             "available_size": size,
         }
     required = fill.price_cents
-    if required is not None and price < required:
+    if required is not None and price < Decimal(required):
         return {
             "verdict": "not_fillable",
             "reason": f"the depth was {price}c, the exit needed {required}c",
             "available_size": size,
         }
-    if size < contracts:
+    if size < Decimal(contracts):
         return {
             "verdict": "not_fillable",
             "reason": f"only {size} contract(s) were on the book, {contracts} needed",

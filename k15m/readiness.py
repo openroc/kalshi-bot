@@ -108,9 +108,12 @@ LIVE_TRADING_REQUIREMENTS: List[Requirement] = [
     Requirement(
         name="order book depth",
         description=(
-            "the size that was available at the price.  The recorder writes the "
-            "top of the book and the volume but no levels, so a take profit "
-            "cannot be verified (P0-1)."
+            "the size that was available at the price.  The depth capture "
+            "(k15m/depth.py) writes it into its own sidecar for the alerts "
+            "that are fired from now on, but the alerts of the past have none "
+            "and the take profit is still booked from the target price, so a "
+            "take profit cannot be verified for the sample that exists "
+            "(P0-1)."
         ),
     ),
     Requirement(
@@ -212,6 +215,22 @@ def journal_has_depth_column() -> bool:
     return any("depth" in name for name in HEADERS)
 
 
+def depth_sidecar_exists() -> bool:
+    """
+    Is the depth of the book captured at all?
+
+    Since the depth capture was added the book is read around every entry and
+    every take profit and written to its own file (k15m/depth.py).  This does
+    *not* close P0-1: the journal keeps its 21 columns, so the alerts of the
+    past have no depth, and the take profit is still booked from the target
+    price instead of from a fill that the depth confirms.
+    """
+    source = _read(_package_dir() / "depth.py")
+    if not source:
+        return False
+    return "orderbook" in source and "DepthRecorder" in source
+
+
 def fee_model_exists() -> bool:
     """Is the official fee model implemented?"""
     return (_package_dir() / "fees.py").exists()
@@ -262,6 +281,7 @@ def evaluate(
     limits = risk_limits(config_path)
     limits_on = [name for name, value in limits.items() if value is not None]
     depth = recorder_writes_depth()
+    sidecar = depth_sidecar_exists()
 
     items: List[P0Item] = [
         P0Item(
@@ -277,6 +297,15 @@ def evaluate(
                 "of check_open_alerts).  k15m/provenance.py can label every "
                 "row with the fill model it used, but that label lives in the "
                 "sidecar columns - the live journal does not carry it yet."
+                + (
+                    "  The depth of the book is now captured in its own file "
+                    "(k15m/depth.py): it is read around every entry and every "
+                    "take profit and the reconciliation can say whether the "
+                    "exit was fillable.  The journal keeps its 21 columns, so "
+                    "the alerts of the past carry no depth at all."
+                    if sidecar
+                    else ""
+                )
             ),
             closes_when=(
                 "the recorder writes the depth of the traded side and the take "
@@ -286,6 +315,13 @@ def evaluate(
             caveat=(
                 "the label can make the assumption visible, it does not make "
                 "the fill real."
+                + (
+                    "  The depth capture only measures the alerts that were "
+                    "fired after it was switched on, and it does not change "
+                    "the way the take profit is booked."
+                    if sidecar
+                    else ""
+                )
             ),
         ),
         P0Item(

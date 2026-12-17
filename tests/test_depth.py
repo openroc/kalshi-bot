@@ -1,0 +1,418 @@
+"""The depth of the book (P0-1).
+
+The journal of the bot holds the top of the book but not the size behind a
+price, so a take profit is booked from the target price and nothing can say
+afterwards whether one contract could have been filled at it.
+
+These tests cover the three things that matter:
+
+* the order book is parsed the way Kalshi answers it (fixed point strings,
+  sizes in contracts, the ask of one side being the bid of the other);
+* the capture never gets in the way of an alert - the alert is sent and
+  journalled first, the depth follows in the background;
+* the read-only guard still refuses every trading endpoint.  Only the market
+  data endpoint ``GET /markets/{ticker}/orderbook`` is let through.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+from decimal import Decimal
+
+import pytest
+from conftest import series_from
+
+from k15m.depth import (
+    DEPTH_COLUMNS,
+    DepthIndex,
+    DepthRecorder,
+    parse_orderbook,
+)
+from k15m.engine import Engine
+from k15m.kalshi import Contract, ReadOnlyViolation, _assert_read_only
+from k15m.logbook import HEADERS, Logbook
+from k15m.settings_store import SettingsStore
+from k15m.setups import Candidate
+
+
+# ----------------------------------------------------------------- the payload
+
+def _payload() -> dict:
+    """One order book answer, the way the API sends it."""
+    return {
+        "orderbook_fp": {
+            # The YES bids: the best one is 0.1300 with 10256.88 contracts.
+            "yes_dollars": [
+                ["0.1000", "5000.0000"],
+                ["0.1200", "2000.0000"],
+                ["0.1300", "10256.8800"],
+            ],
+            # The NO bids: the best one is 0.8800 with 4021 contracts.
+            "no_dollars": [
+                ["0.8600", "111.1100"],
+                ["0.8700", "222.2200"],
+                ["0.8800", "4021.0000"],
+            ],
+        }
+    }
+
+
+def test_the_prices_and_the_sizes_are_read_out_of_the_book():
+    snapshot = parse_orderbook(_payload(), ticker="KXTEST", ts=1000.0)
+    assert snapshot is not None
+    # The best bid of each side, in cents.
+    assert snapshot.yes_bid_cents == 13
+    assert snapshot.no_bid_cents == 88
+    # The ask of one side is the bid of the other.
+    assert snapshot.yes_ask_cents == 100 - 88
+    assert snapshot.no_ask_cents == 100 - 13
+
+
+def test_the_prices_keep_the_sub_cent_tick_of_the_market():
+    """
+    The markets this bot trades have a 0.1c step, so a price that is rounded
+    to a whole cent can be wrong by half a cent - and half a cent is enough
+    to turn a "fillable" exit into "not fillable".
+    """
+    payload = {
+        "orderbook_fp": {
+            "yes_dollars": [["0.1260", "10.00"]],
+            "no_dollars": [["0.8740", "12.50"]],
+        }
+    }
+    snapshot = parse_orderbook(payload, ticker="KXTEST", ts=1000.0)
+    assert snapshot is not None
+    assert snapshot.yes_bid_cents == Decimal("12.60")
+    assert snapshot.no_bid_cents == Decimal("87.40")
+    # The ask of one side is the bid of the other - in cents, not in dollars.
+    assert snapshot.yes_ask_cents == Decimal("12.60")
+    assert snapshot.no_ask_cents == Decimal("87.40")
+    # A price of 12.6c is not 12c.
+    assert snapshot.yes_bid_cents != 12
+
+
+def test_the_size_is_a_number_of_contracts_and_not_of_dollars():
+    snapshot = parse_orderbook(_payload(), ticker="KXTEST", ts=1000.0)
+    assert snapshot is not None
+    # The size behind the best YES bid.
+    assert snapshot.yes_bid_size == Decimal("10256.88")
+    assert str(snapshot.yes_bid_size.normalize()) == "10256.88"
+    # The liquidity behind the YES ask is the NO bid.
+    assert snapshot.yes_ask_size == snapshot.no_bid_size == Decimal("4021")
+
+
+def test_the_depth_of_the_best_levels_is_summed_up():
+    snapshot = parse_orderbook(_payload(), ticker="KXTEST", ts=1000.0)
+    assert snapshot is not None
+    # The three best YES bids: 10256.88 + 2000 + 5000.
+    assert snapshot.yes_bid_depth3 == Decimal("17256.88")
+    # The three best NO bids: 4021 + 222.22 + 111.11.
+    assert snapshot.no_bid_depth3 == Decimal("4354.33")
+    assert snapshot.yes_levels == 3
+    assert snapshot.no_levels == 3
+
+
+def test_a_book_without_levels_is_no_measurement():
+    assert parse_orderbook({}, ticker="KXTEST") is None
+    assert parse_orderbook({"orderbook_fp": {"yes_dollars": [], "no_dollars": []}}) is None
+    # A broken level is skipped, not guessed.
+    payload = {"orderbook_fp": {"yes_dollars": [["0.1000", "abc"]], "no_dollars": []}}
+    assert parse_orderbook(payload, ticker="KXTEST") is None
+
+
+def test_the_exit_and_the_entry_use_the_right_side_of_the_book():
+    snapshot = parse_orderbook(_payload(), ticker="KXTEST", ts=1000.0)
+    assert snapshot is not None
+    # A long YES is sold into the YES bid ...
+    assert snapshot.exit_sample("YES")["price_cents"] == 13
+    # ... and bought from the YES ask, which is the NO bid.
+    assert snapshot.entry_sample("YES")["price_cents"] == 12
+    # A long NO is sold into the NO bid and bought from the NO ask.
+    assert snapshot.exit_sample("NO")["price_cents"] == 88
+    assert snapshot.entry_sample("NO")["price_cents"] == 87
+
+
+# ----------------------------------------------------------------- the writer
+
+def test_the_recorder_writes_the_header_once_and_appends(tmp_path):
+    path = tmp_path / "logs" / "depth.csv"
+    recorder = DepthRecorder(path)
+    snapshot = parse_orderbook(_payload(), ticker="KXTEST", ts=1000.0)
+
+    assert recorder.record(snapshot, event="entry", asset="gold", direction="YES") is True
+    assert recorder.record(snapshot, event="exit", asset="gold", direction="YES") is True
+
+    with path.open("r", newline="", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 2
+    assert rows[0]["event"] == "entry"
+    assert rows[1]["event"] == "exit"
+    assert rows[0]["yes_bid_cents"] == "13.00"
+    assert rows[0]["yes_bid_size"] == "10256.88"
+    # The header is written once, not once per row.
+    with path.open("r", encoding="utf-8") as fh:
+        assert fh.read().count("ts_iso,ticker") == 1
+
+
+def test_a_recorder_that_is_off_writes_nothing(tmp_path):
+    path = tmp_path / "depth.csv"
+    recorder = DepthRecorder(path, enabled=False)
+    snapshot = parse_orderbook(_payload(), ticker="KXTEST", ts=1000.0)
+    assert recorder.record(snapshot, event="entry") is False
+    assert not path.exists()
+
+
+# ------------------------------------------------------------- the read guard
+
+def test_the_order_book_may_be_read_but_the_trading_endpoints_may_not():
+    _assert_read_only("/markets/KXGOLD15M-26DEC091200-15/orderbook")
+    for path in (
+        "/orders",
+        "/portfolio/orders",
+        "/portfolio/positions",
+        "/cancel",
+        "/fcm/subscriptions",
+        "/create_batch",
+        "/markets/KX/orderbook/extra",
+    ):
+        with pytest.raises(ReadOnlyViolation):
+            _assert_read_only(path)
+
+
+# ---------------------------------------------------------------- the engine
+
+class FakeTelegram:
+    def __init__(self) -> None:
+        self.messages = []
+
+    async def send(self, text: str, chat_id=None) -> bool:
+        self.messages.append(text)
+        return True
+
+
+class SlowOrderBook:
+    """An order book client that is slower than the alert."""
+
+    def __init__(self, delay: float = 0.3) -> None:
+        self.delay = delay
+        self.calls = []
+
+    async def get_orderbook(self, ticker: str, timeout: float = 5.0) -> dict:
+        self.calls.append(ticker)
+        await asyncio.sleep(self.delay)
+        return _payload()
+
+
+def _contract(asset: str = "gold") -> Contract:
+    return Contract(
+        ticker="KXGOLD15M-26DEC091200-15",
+        event_ticker="KXGOLD15M-26DEC091200",
+        series_ticker="KXGOLD15M",
+        target_price=2651.0,
+        open_time=600.0,
+        close_time=1900.0,
+        yes_bid=8,
+        yes_ask=10,
+        no_bid=90,
+        no_ask=92,
+        volume=500,
+    )
+
+
+def _only_gold(config) -> None:
+    for name in list(config.raw["assets"]):
+        cfg = config.raw["assets"][name]
+        for setup in ("dip", "momentum", "fade"):
+            cfg["setups"].setdefault(setup, {})["enabled"] = setup == "dip" and name == "gold"
+        cfg["enabled"] = name == "gold"
+
+
+def _evaluator(monkeypatch):
+    def evaluate(ctx):
+        return Candidate(
+            asset=ctx.asset,
+            setup=ctx.setup,
+            direction="YES",
+            entry_ask=10,
+            max_entry=15,
+            take_profit_cents=0,
+            target_price=ctx.contract.target_price,
+            price_at_alert=ctx.price,
+            minutes_left=ctx.minutes_left,
+            reasons=["fake"],
+        )
+
+    monkeypatch.setattr("k15m.engine.EVALUATORS", {"dip": evaluate})
+
+
+def _journal_rows(tmp_path):
+    from k15m.report import read_rows
+
+    return read_rows(tmp_path / "alerts.csv")
+
+
+def test_the_alert_does_not_wait_for_the_depth(config, tmp_path, monkeypatch):
+    """
+    The alert is sent and journalled first; the depth follows in the
+    background.  A slow order book must not hold up an alert.
+    """
+    _only_gold(config)
+    _evaluator(monkeypatch)
+    depth_path = tmp_path / "depth.csv"
+    client = SlowOrderBook(delay=0.3)
+    engine = Engine(
+        config=config,
+        settings=SettingsStore(tmp_path / "settings.json"),
+        telegram=FakeTelegram(),
+        logbook=Logbook(tmp_path / "alerts.csv"),
+        contracts={"gold": _contract()},
+        series={"gold": series_from([(1500.0, 2650.0)])},
+        clock=lambda: 1500.0,
+        kalshi_client=client,
+        depth_recorder=DepthRecorder(depth_path),
+    )
+
+    async def _run() -> None:
+        await engine.tick(1500.0)
+        # The alert is out and the journal has the row ...
+        assert len(engine.telegram.messages) == 1
+        assert len(_journal_rows(tmp_path)) == 1
+        # ... while the depth capture is still running.
+        assert not depth_path.exists() or depth_path.stat().st_size == 0
+        await engine.drain_depth_tasks()
+        # Now the sample is there.
+        assert depth_path.exists()
+        with depth_path.open("r", newline="", encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        assert len(rows) == 1
+        assert rows[0]["event"] == "entry"
+        assert rows[0]["ticker"] == "KXGOLD15M-26DEC091200-15"
+        assert rows[0]["yes_bid_cents"] == "13.00"
+
+    asyncio.run(_run())
+
+
+def test_the_journal_keeps_its_columns(config, tmp_path, monkeypatch):
+    """The depth goes into its own file - the journal keeps its 21 columns."""
+    _only_gold(config)
+    _evaluator(monkeypatch)
+    engine = Engine(
+        config=config,
+        settings=SettingsStore(tmp_path / "settings.json"),
+        telegram=FakeTelegram(),
+        logbook=Logbook(tmp_path / "alerts.csv"),
+        contracts={"gold": _contract()},
+        series={"gold": series_from([(1500.0, 2650.0)])},
+        clock=lambda: 1500.0,
+        kalshi_client=SlowOrderBook(delay=0.0),
+        depth_recorder=DepthRecorder(tmp_path / "depth.csv"),
+    )
+
+    async def _run() -> None:
+        await engine.tick(1500.0)
+        await engine.drain_depth_tasks()
+
+    asyncio.run(_run())
+    assert len(HEADERS) == 21
+    assert not any("depth" in name for name in HEADERS)
+    assert len(_journal_rows(tmp_path)) == 1
+
+
+def test_without_a_recorder_nothing_is_captured(config, tmp_path, monkeypatch):
+    """No recorder, no depth - the bot behaves exactly as before."""
+    _only_gold(config)
+    _evaluator(monkeypatch)
+    client = SlowOrderBook(delay=0.0)
+    engine = Engine(
+        config=config,
+        settings=SettingsStore(tmp_path / "settings.json"),
+        telegram=FakeTelegram(),
+        logbook=Logbook(tmp_path / "alerts.csv"),
+        contracts={"gold": _contract()},
+        series={"gold": series_from([(1500.0, 2650.0)])},
+        clock=lambda: 1500.0,
+        kalshi_client=client,
+    )
+
+    async def _run() -> None:
+        await engine.tick(1500.0)
+        await engine.drain_depth_tasks()
+
+    asyncio.run(_run())
+    assert client.calls == []
+    assert len(_journal_rows(tmp_path)) == 1
+
+
+# ------------------------------------------------------------- the sidecar
+
+def test_the_depth_index_finds_the_sample_of_the_entry_and_of_the_exit():
+    rows = [
+        {
+            "ts_iso": "2026-12-17T10:00:00",
+            "ticker": "KXTEST",
+            "event": "entry",
+            "yes_bid_cents": "13",
+            "yes_bid_size": "10256.88",
+            "yes_ask_cents": "12",
+            "yes_ask_size": "4021",
+            "no_bid_cents": "88",
+            "no_bid_size": "4021",
+            "no_ask_cents": "87",
+            "no_ask_size": "10256.88",
+        },
+        {
+            "ts_iso": "2026-12-17T10:05:00",
+            "ticker": "KXTEST",
+            "event": "exit",
+            "yes_bid_cents": "36",
+            "yes_bid_size": "500",
+            "yes_ask_cents": "37",
+            "yes_ask_size": "600",
+            "no_bid_cents": "63",
+            "no_bid_size": "600",
+            "no_ask_cents": "64",
+            "no_ask_size": "500",
+        },
+    ]
+    index = DepthIndex(rows)
+    entry = index.entry_for("KXTEST", None)
+    exit_row = index.exit_for("KXTEST", None)
+    assert entry is not None and entry["yes_bid_cents"] == "13"
+    assert exit_row is not None and exit_row["yes_bid_cents"] == "36"
+
+
+def test_the_depth_columns_are_appended_at_the_end_of_the_reconciliation():
+    """The provenance and the depth columns come after the old ones."""
+    from k15m.reconcile import compare_row
+
+    row = {
+        "alert_ts_iso": "2026-12-17T10:00:00",
+        "asset": "gold",
+        "setup": "dip",
+        "ticker": "KXTEST",
+        "direction": "yes",
+        "entry_ask_cents": "10",
+        "outcome": "tp",
+        "tp_target_cents": "36",
+        "odds_at_tp": "36",
+        "pnl_cents": "26",
+    }
+    result = compare_row(row, {"status": "finalized", "result": "yes"})
+    keys = list(result.keys())
+    # The old columns are still in front, in their old order.
+    assert keys[:4] == ["alert_ts_iso", "asset", "setup", "ticker"]
+    # The depth columns are at the end.
+    assert keys[-8:] == [
+        "depth_entry_recorded",
+        "depth_entry_price_cents",
+        "depth_entry_size",
+        "depth_exit_recorded",
+        "depth_exit_price_cents",
+        "depth_exit_size",
+        "depth_fill_verdict",
+        "depth_fill_note",
+    ]
+    # Without a depth sidecar the verdict cannot be given.
+    assert result["depth_fill_verdict"] == "unknown"
+    assert result["depth_exit_recorded"] == "no"

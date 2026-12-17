@@ -175,13 +175,18 @@ def _round2(value: Optional[Decimal]) -> Optional[float]:
     return float(value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
-def compare_row(row: Dict[str, str], market: Dict[str, Any]) -> Dict[str, Any]:
+def compare_row(
+    row: Dict[str, str],
+    market: Dict[str, Any],
+    depth_index: Optional[Any] = None,
+) -> Dict[str, Any]:
     """
     Compare one journal row with Kalshi's official market state.
 
     The returned dict is flat so it can be written to a CSV as is.  The fee
     columns are appended at the end: the columns that were there before keep
-    their name, their order and their meaning.
+    their name, their order and their meaning.  The provenance columns and
+    the depth columns come after them, in that order.
     """
     ticker = str(row.get("ticker", "") or "")
     outcome = str(row.get("outcome", "") or "").strip().lower()
@@ -243,7 +248,115 @@ def compare_row(row: Dict[str, str], market: Dict[str, Any]) -> Dict[str, Any]:
         "error": str(market.get("_error", "") or ""),
     }
     result.update(fee_columns(row, result))
+    provenance = provenance_columns(row)
+    entry, exit_sample = depth_samples(row, depth_index)
+    depth = depth_columns(row, entry, exit_sample)
+    # The provenance column says whether the fill was checked against the
+    # depth: it can only be "yes" when the depth says the exit was fillable.
+    if depth.get("depth_fill_verdict") == "fillable":
+        provenance["depth_verified"] = "yes"
+    result.update(provenance)
+    result.update(depth)
     return result
+
+
+def provenance_columns(row: Dict[str, str]) -> Dict[str, Any]:
+    """
+    The provenance of one journal row - appended to the sidecar.
+
+    Where the settlement came from, which fill model produced the outcome and
+    whether the fill could be checked against the depth of the book.
+    """
+    from . import provenance as _provenance
+
+    return dict(_provenance.annotate(row))
+
+
+def depth_samples(
+    row: Dict[str, str],
+    depth_index: Optional[Any] = None,
+) -> Any:
+    """
+    The depth samples of one row: the one of the entry and the one of the exit.
+
+    Both are ``None`` when the depth sidecar holds nothing for that ticker -
+    which is the case for every alert that was fired before the capture was
+    switched on.
+    """
+    if depth_index is None:
+        return None, None
+    ticker = str(row.get("ticker", "") or "").strip()
+    ts = _row_ts(row)
+    try:
+        entry = depth_index.entry_for(ticker, ts)
+        exit_sample = depth_index.exit_for(ticker, ts)
+    except Exception:  # noqa: BLE001 - a broken sidecar must not break the report
+        return None, None
+    return entry, exit_sample
+
+
+def _row_ts(row: Dict[str, str]) -> Optional[float]:
+    """The alert time of a journal row."""
+    from .report import parse_ts
+
+    ts = parse_ts(row.get("alert_ts"))
+    if ts is None:
+        ts = parse_ts(row.get("alert_ts_iso"))
+    return ts
+
+
+def depth_columns(
+    row: Dict[str, str],
+    entry: Optional[Dict[str, str]] = None,
+    exit_row: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """
+    The depth of the traded side - appended to the sidecar.
+
+    The entry sample is what the book looked like when the alert fired, the
+    exit sample what it looked like when the take profit was booked.  The
+    verdict answers the question of P0-1: was there size behind the price the
+    exit was booked at?
+
+    A settled contract has no exit to fill, so its verdict is
+    ``not_applicable`` - the depth of the entry is still written down.
+    """
+    from . import provenance as _provenance
+    from .depth import row_sample
+
+    direction = str(row.get("direction", "") or "").strip().upper()
+    entry_sample = row_sample(entry, direction, kind="entry")
+    exit_sample = row_sample(exit_row, direction, kind="exit")
+    outcome = str(row.get("outcome", "") or "").strip().lower()
+
+    verdict = "not_applicable"
+    note = "the contract was settled at the expiry - there is no exit to fill."
+    if outcome == "tp":
+        # The exit was booked at the target price of the alert.
+        required = _num(row.get("tp_target_cents"))
+        if required is None:
+            required = _num(row.get("odds_at_tp"))
+        fill = _provenance.FillModel(
+            model=_provenance.FILL_MODEL_TP_OBSERVED,
+            price_source="target",
+            price_cents=None if required is None else int(required),
+            depth_verified=False,
+            note="",
+        )
+        checked = _provenance.verify_fill_against_depth(fill, exit_sample)
+        verdict = checked["verdict"]
+        note = checked["reason"]
+
+    return {
+        "depth_entry_recorded": "yes" if entry else "no",
+        "depth_entry_price_cents": "" if not entry_sample else entry_sample["price_cents"],
+        "depth_entry_size": "" if not entry_sample else entry_sample["size"],
+        "depth_exit_recorded": "yes" if exit_row else "no",
+        "depth_exit_price_cents": "" if not exit_sample else exit_sample["price_cents"],
+        "depth_exit_size": "" if not exit_sample else exit_sample["size"],
+        "depth_fill_verdict": verdict,
+        "depth_fill_note": note,
+    }
 
 
 def fee_columns(
@@ -540,6 +653,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="sidecar CSV with the per-trade comparison")
     parser.add_argument("--include-tp", action="store_true",
                         help="also check take-profit exits (they carry no verdict)")
+    parser.add_argument("--depth-file", default="logs/depth.csv",
+                        help="the depth sidecar of the book (default: logs/depth.csv)")
     parser.add_argument("--json", action="store_true", help="print JSON instead of text")
     parser.add_argument("--delay", type=float, default=0.25,
                         help="pause between requests in seconds (default: 0.25)")
@@ -578,7 +693,22 @@ async def run(args: argparse.Namespace) -> int:
         print(f"Reconciling {len(tickers)} contracts against Kalshi (read-only)...")
         markets = await fetch_markets(client, tickers, delay_s=args.delay)
 
-    comparisons = [compare_row(row, markets.get(str(row.get("ticker", "")), {})) for row in wanted]
+    # The depth of the book (P0-1).  It is optional: without the sidecar the
+    # depth columns are empty and nothing else changes.
+    depth_index = None
+    depth_path = Path(getattr(args, "depth_file", None) or "logs/depth.csv")
+    if depth_path.exists():
+        from .depth import DepthIndex
+
+        depth_index = DepthIndex.from_file(depth_path)
+        print(f"depth samples: {depth_path} ({len(depth_index.rows)} row(s))")
+    else:
+        print(f"no depth sidecar at {depth_path} - the depth columns stay empty")
+
+    comparisons = [
+        compare_row(row, markets.get(str(row.get("ticker", "")), {}), depth_index)
+        for row in wanted
+    ]
     summary = summarize(comparisons)
 
     write_csv(args.out, comparisons)

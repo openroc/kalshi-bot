@@ -156,7 +156,7 @@ instead of the target price of the alert.
 
 | # | P0 | Status | What exists | What is missing |
 |---|---|---|---|---|
-| P0-1 | The take profit is a *modelled* fill | **open** | `k15m/provenance.py` labels every row (`tp_target`, `tp_observed`, `settled`, `open`) and offers `verify_fill_against_depth()`; the label lands in the sidecar columns, **not** in the live journal's `notes` yet | the recorder writes no order book depth (`k15m/replay.py`), so *whether* a take profit would have been filled cannot be measured - only labelled |
+| P0-1 | The take profit is a *modelled* fill | **open** | `k15m/provenance.py` labels every row (`tp_target`, `tp_observed`, `settled`, `open`) and offers `verify_fill_against_depth()`; the label lands in the sidecar columns, **not** in the live journal's `notes` yet; `k15m/depth.py` reads the order book around every entry and every take profit and writes it to its own sidecar (`logs/depth.csv`, 20 columns, the journal keeps its 21) | the capture is **off by default** and no bot has been restarted with it on, so the sidecar is still empty; the take profit is still booked from the target price instead of from the book, and the alerts of the past have no depth at all |
 | P0-2 | The settlement came from a different source than the bot | **open (the mechanism is in, the journal is not)** | `k15m/reconcile.py` compares every row against Kalshi's own result, the sidecar carries the official P/L and the fees, and `k15m/engine.py::_book_official` can book the official result into the journal (only `outcome`, `pnl_cents` and `notes` - the `settlement_price` column keeps the price the bot read itself; `scripts/claim_open_alerts_once.py` does the same offline and leaves a copy in `logs/backups/`), while `k15m/reclaim.py` re-adopts the alerts a restart left open | the live journals are still booked from the bot's own reading - the official settlement is a **sidecar**, not the journal - and the basis gap (0.16% median, 1.70% max) has not been measured on a sample that is big enough to act on |
 | P0-3 | The fee eats the positive expectation | **closed in code, not in the strategy** | the fee model, the fee-aware report, the fee columns of the sidecar | the baseline sample is **negative** after the fee (−4c direct, −70c non-direct); the strategy's after-fee expectation is still unproven |
 | P0-4 | No money and risk control | **open** | `k15m/risk.py`: per-trade cap, per-asset and total open exposure, daily loss circuit breaker, daily alert cap - all default-off, all enforced *before* the alert is sent and before the journal row is written, and replayable over the journal | **no values are authorized**: `config.yaml` still has `max_open_exposure_cents: 0` (off) and no `max_trade_cents`, `max_total_exposure_cents`, `max_daily_loss_cents` or `max_daily_alerts` |
@@ -184,9 +184,48 @@ What exists is the labelling: `k15m/provenance.py` classifies a row
 (`FILL_MODEL_TP_TARGET`, `TP_OBSERVED`, `SETTLED`, `OPEN`) and provides
 `verify_fill_against_depth(fill, depth, contracts)` for the day the depth is
 recorded.  That label is produced on request and lands in the sidecar
-columns - the live journal does not carry it yet.  Adding a depth column to
-the recorder is the only way to close this item, and that is a change to the
-live bots.
+columns - the live journal does not carry it yet.
+
+### P0-1 in detail: the depth capture (built, off, not deployed)
+
+`k15m/depth.py` is the piece that was missing: it reads the book of the
+market at the two moments that matter - the entry of an alert and its take
+profit - and writes it to its own file.
+
+* **The endpoint.**  `GET /trade-api/v2/markets/{ticker}/orderbook`, public,
+  no key.  It answers with `orderbook_fp.yes_dollars` / `no_dollars`, each a
+  list of `[price_dollars, count_fp]`, both sides **bids**, ascending, the
+  best one last.  `count_fp` is a number of **contracts**
+  ([order book responses](https://docs.kalshi.com/getting_started/orderbook_responses),
+  [fixed point representation](https://docs.kalshi.com/getting_started/fixed_point_migration)),
+  not a dollar amount.  The `KX*15M` books have a sub-cent tick
+  (`tapered_deci_cent`), so the prices are kept in cents with two decimals:
+  a book price of 45.2 ¢ is recorded as `45.20`, not as `45`.
+* **The mapping.**  A book has no asks.  A YES ask of P is the NO bid of
+  100−P, and the liquidity behind that ask is the size of the NO bid.  A long
+  YES is therefore *exited* into the YES bid and *entered* from the YES ask
+  (= NO bid).
+* **The sidecar.**  `logs/depth.csv`, 20 columns, one row per sample.  The
+  alert journal keeps its 21 columns - the depth is a sidecar, so every reader
+  of the journal keeps working.
+* **The timing.**  The capture runs as a background task with a 5 s timeout,
+  *after* the alert was sent and the journal row was written.  A timeout, a
+  429 or a broken book means no sample; it never delays an alert and never
+  costs a journal row.
+* **The switch.**  `depth.enabled` in `config.yaml`, **off by default**.  No
+  bot has been restarted with it on yet, so the sidecar does not exist and
+  the reconciliation prints `no depth sidecar`.
+* **The read-back.**  `k15m.reconcile --depth-file logs/depth.csv` adds eight
+  columns at the end of its output and sets `depth_verified` to `yes` only
+  when the depth says the exit was fillable (`fillable` / `not_fillable` /
+  `unknown`).
+* **The guard.**  `GET /markets/{ticker}/orderbook` is the one path the
+  read-only guard lets through; orders, portfolio, cancels and everything else
+  are still refused, and the tests check it.
+
+What this does **not** do: it does not change how a take profit is booked (it
+is still booked at the target price), it does not reach the alerts of the
+past, and it does not close P0-1.
 
 ### P0-4 in detail: the risk control that exists but is off
 
@@ -236,7 +275,8 @@ It exits 1 while any P0 item is open - it is a gate, not a report.
 ## 5. What is not proven
 
 * the after-fee expectation of the setups (P0-3, sample too small),
-* whether a take profit would have been filled (P0-1, no depth recorded),
+* whether a take profit would have been filled (P0-1, the depth capture exists
+  but is off, no bot runs it, and the sidecar is still empty),
 * the risk limits that a real account would need (P0-4, no authorized
   values),
 * the settlement of the live Windows bot (27 alerts, no official
@@ -265,6 +305,10 @@ It exits 1 while any P0 item is open - it is a gate, not a report.
 
 # the readiness gate
 .\.venv\Scripts\python.exe -m k15m.readiness
+
+# a live order book, read with the new client and written with the recorder
+$env:KALSHI_PROXY="http://127.0.0.1:1080"   # only needed on a blocked network
+.\.venv\Scripts\python.exe ..\win-analysis\probe_depth_live.py
 ```
 
 ## 7. The rules of the rollout

@@ -263,7 +263,8 @@ def test_the_fee_columns_are_appended_at_the_end():
     """
     The columns that were there before keep their name, their order and their
     meaning - the fee columns are added behind them, so an older consumer of
-    the sidecar keeps working.
+    the sidecar keeps working.  Behind the fee columns come the provenance
+    columns and the depth columns, in that order.
     """
     old = [
         "alert_ts_iso", "asset", "setup", "ticker", "direction", "entry_ask_cents",
@@ -276,8 +277,9 @@ def test_the_fee_columns_are_appended_at_the_end():
              settlement_price=100.5, target_price=100.0, ticker="KXTEST-1"),
         _market(result="yes", floor_strike=100.0),
     )
-    assert list(result.keys())[:len(old)] == old
-    assert list(result.keys())[len(old):] == [
+    keys = list(result.keys())
+    assert keys[:len(old)] == old
+    fee_columns = [
         "fee_entry_cents_direct",
         "fee_exit_cents_direct",
         "fee_total_cents_direct",
@@ -287,6 +289,24 @@ def test_the_fee_columns_are_appended_at_the_end():
         "net_pnl_cents_non_direct",
         "fee_total_cents_direct_maker_exit",
         "net_pnl_cents_direct_maker_exit",
+    ]
+    assert keys[len(old):len(old) + len(fee_columns)] == fee_columns
+    # The provenance columns come after the fee columns.
+    from k15m.provenance import PROVENANCE_COLUMNS
+
+    assert keys[len(old) + len(fee_columns):len(old) + len(fee_columns) + len(PROVENANCE_COLUMNS)] == list(
+        PROVENANCE_COLUMNS
+    )
+    # The depth columns are the last ones.
+    assert keys[-8:] == [
+        "depth_entry_recorded",
+        "depth_entry_price_cents",
+        "depth_entry_size",
+        "depth_exit_recorded",
+        "depth_exit_price_cents",
+        "depth_exit_size",
+        "depth_fill_verdict",
+        "depth_fill_note",
     ]
 
 

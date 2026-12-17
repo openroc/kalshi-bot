@@ -24,6 +24,7 @@ Per evaluation tick (default: every second) the engine:
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import time
@@ -33,6 +34,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from .config import Config
+from .depth import parse_orderbook
 from .filters import FilterInputs, evaluate_all
 from .indicators import PriceSeries, correlation, trend_from_bars
 from .kalshi import Contract, parse_contract
@@ -55,6 +57,11 @@ SETUP_LABELS = {
 # journal notes).  Kalshi finalizes a 15 minute contract within a couple of
 # minutes, so the grace period is only a safety net.
 CLAIM_OFFICIAL_GRACE_S = 600.0
+
+# How long the depth capture waits for the order book.  The capture runs in
+# the background and must never hold up an alert, so it gets its own, short
+# deadline.
+DEPTH_TIMEOUT_S = 5.0
 
 # Feed errors that will NOT fix themselves: a missing API key or a feed
 # the key is not entitled to.  Everything else (a websocket that was
@@ -167,6 +174,7 @@ class Engine:
         kalshi_client: Optional[Any] = None,
         dry_run: bool = False,
         clock=time.time,
+        depth_recorder: Optional[Any] = None,
     ) -> None:
         self.config = config
         self.settings = settings
@@ -249,6 +257,11 @@ class Engine:
         # The prices of the last evaluation pass - the payload a tick
         # marker carries (see ``price_snapshot``).
         self._snapshot: Dict[str, Any] = {"w": [], "px": {}}
+        # The depth of the book (P0-1).  The recorder is optional and off
+        # until the configuration asks for it: the depth is a measurement, it
+        # never changes an alert and it never writes to the journal.
+        self._depth = depth_recorder
+        self._depth_tasks: set = set()
 
     # =================================================================
     # helpers
@@ -588,6 +601,90 @@ class Engine:
         if direction.upper() == "YES":
             return contract.yes_bid
         return contract.no_bid
+
+    # =============================================================
+    # the depth of the book (P0-1)
+    # =============================================================
+
+    def _depth_enabled(self) -> bool:
+        """Is the depth capture switched on?"""
+        return self._depth is not None and bool(getattr(self._depth, "enabled", True))
+
+    async def _capture_depth(
+        self,
+        ticker: str,
+        asset: str,
+        event: str,
+        direction: str,
+        now: float,
+    ) -> Optional[Any]:
+        """
+        Read the depth of the book of one market and write it to the sidecar.
+
+        Best effort, never fatal: a 429, a timeout or a body that is not a
+        book means "no measurement", not a problem.  Nothing here can change
+        an alert.
+        """
+        if not self._depth_enabled() or self.kalshi_client is None:
+            return None
+        try:
+            payload = await self.kalshi_client.get_orderbook(ticker, timeout=DEPTH_TIMEOUT_S)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a lookup must never kill the loop
+            log.debug("depth lookup for %s failed: %s", ticker, exc)
+            return None
+        try:
+            snapshot = parse_orderbook(payload, ticker=ticker, ts=now)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("could not read the depth of %s: %s", ticker, exc)
+            return None
+        if snapshot is None:
+            return None
+        try:
+            self._depth.record(snapshot, event=event, asset=asset, direction=direction)
+        except Exception as exc:  # noqa: BLE001 - the recorder never raises, but just in case
+            log.warning("could not record the depth of %s: %s", ticker, exc)
+        return snapshot
+
+    def _schedule_depth(
+        self,
+        ticker: str,
+        asset: str,
+        event: str,
+        direction: str,
+        now: float,
+    ) -> None:
+        """
+        Capture the depth in the background.
+
+        The alert is sent and journalled *before* this is called, and the
+        capture runs in its own task: a slow or a dead order book must never
+        hold up an alert.
+        """
+        if not self._depth_enabled():
+            return
+        try:
+            task = asyncio.ensure_future(
+                self._capture_depth(ticker, asset, event, direction, now)
+            )
+        except RuntimeError:  # pragma: no cover - no running loop
+            return
+        self._depth_tasks.add(task)
+        task.add_done_callback(self._depth_done)
+
+    def _depth_done(self, task: Any) -> None:
+        self._depth_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            log.warning("the depth capture failed: %s", exc)
+
+    async def drain_depth_tasks(self) -> None:
+        """Wait for the depth captures that are still running (used by tests)."""
+        while self._depth_tasks:
+            await asyncio.gather(*list(self._depth_tasks), return_exceptions=True)
 
     async def _check_stop_advisory(
         self,
@@ -1253,6 +1350,10 @@ class Engine:
         # open position itself is owned by the engine (``self._active``) -
         # the risk book is handed the exposure when it decides.
         self._risk.note_alert(now)
+        # The depth of the book around the entry (P0-1).  It is captured
+        # *after* the alert was sent and journalled and it runs in the
+        # background: the measurement may never arrive, the alert must.
+        self._schedule_depth(contract.ticker, asset, "entry", candidate.direction, now)
         return None
 
     # =================================================================
@@ -1534,6 +1635,13 @@ class Engine:
                             # the outcome anyway, so only the TP odds are lost.
                             log.warning("could not journal the take profit of %s: %s",
                                         alert.ticker, exc)
+                    # The depth of the book around the exit (P0-1): what was
+                    # on the book when the take profit was booked.  It is a
+                    # measurement in the background, it cannot change the
+                    # exit and it cannot hold up the loop.
+                    self._schedule_depth(
+                        alert.ticker, alert.asset, "exit", alert.direction, now
+                    )
 
             # ---- advisory exit -----------------------------------------
             # The bot does not trade, so this is a reminder and nothing

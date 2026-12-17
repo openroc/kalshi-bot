@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .config import Config
+from .depth import DEFAULT_DEPTH_CSV, DepthRecorder
 from .engine import Engine
 from .kalshi import KalshiClient, KalshiStream, MarketBook, ContractManager
 from .logbook import Logbook
@@ -346,12 +347,23 @@ async def run_live(args: argparse.Namespace) -> int:
     logbook = Logbook(journal_path)
     telegram = _make_telegram(config, args.dry_run)
 
+    # The depth of the book (P0-1).  It is off until the configuration asks
+    # for it: the capture writes its own file, it never touches the journal
+    # and it never changes an alert.
+    depth_cfg = config.section("depth")
+    depth_enabled = bool(depth_cfg.get("enabled", False))
+    depth_path = str(
+        depth_cfg.get("csv") or config.get("logging.depth_csv", DEFAULT_DEPTH_CSV)
+    )
+    depth_recorder = DepthRecorder(depth_path, enabled=depth_enabled) if depth_enabled else None
+
     engine = Engine(
         config=config,
         settings=settings,
         telegram=telegram,
         logbook=logbook,
         dry_run=dry_run,
+        depth_recorder=depth_recorder,
     )
 
     # The recorder can be switched on from config.yaml (logging section).

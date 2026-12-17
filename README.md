@@ -959,6 +959,8 @@ default).
 | `risk.max_open_exposure_cents` | Cap on the open exposure of one asset, in cents - the sum of the entry prices of its alerts that are still open. `0` = no cap; the first alert of an asset always goes through. Per machine (see 4). |
 | `<asset>.setups.<setup>.stop_loss_cents` | Distance from the entry price, in cents, at which the bot sends the **exit reminder**. `0`/absent = no reminder. The bot never closes anything (see 4). |
 | `<asset>.setups.<setup>.stop_loss_pct` | The same level as a percentage of the entry price (e.g. `30` = 30 % below the entry). `stop_loss_cents` wins when both are set. `stop_loss_pct` is a percentage **of the entry price**, not of the contract value (see 4). |
+| `depth.enabled` | Capture the order book depth around every entry and every take profit (see 7.9). **Off by default** - a missing key and `false` mean the same thing. |
+| `depth.csv` | Where the depth samples go (default `logs/depth.csv`). |
 
 ### Adding another 15-minute series (SPX, WTI, copper, …)
 
@@ -1397,6 +1399,85 @@ profit exit is free on the `KX*15M` series (they are not in the "Non-Standard
 Fees" table, so the maker multiplier is 0).  The model is `k15m/fees.py`; it
 uses `Decimal`, because a binary float can put a leg on the wrong side of a
 grid boundary.
+
+### 7.9 The order book depth sidecar (`logs/depth.csv`)
+
+The journal holds the top of the book (the four prices and the volume) but not
+the **size that stood behind a price**.  So a take profit is booked at the
+target price of the alert, and nothing in the recorded data can say afterwards
+whether one contract could really have been filled there.  `k15m/depth.py`
+closes that gap for the alerts of the future: it reads the book around every
+entry and every take profit and writes it to its own file.
+
+**The journal does not change.**  It keeps its 21 columns; the depth goes into
+`logs/depth.csv` with 20 columns of its own, so every reader of the journal
+keeps working.
+
+```text
+ts_iso, ticker, asset, event, direction, source,
+yes_bid_cents, yes_bid_size, yes_bid_depth3,
+yes_ask_cents, yes_ask_size, yes_ask_depth3,
+no_bid_cents,  no_bid_size,  no_bid_depth3,
+no_ask_cents,  no_ask_size,  no_ask_depth3,
+yes_levels, no_levels
+```
+
+| Column | Meaning |
+|---|---|
+| `event` | `entry` (right after an alert was sent) or `exit` (right after a take profit was booked) |
+| `*_cents` | the price, in cents, with the sub-cent tick of the market (the `KX*15M` books have a 0.1 ¢ step, so `45.20` is a real price, not `45`) |
+| `*_size` | the size at the best price, **in contracts** - not in dollars (the API calls it `count_fp`) |
+| `*_depth3` | the summed size of the three best levels of that side |
+| `*_levels` | how many levels the side had |
+
+**Where the numbers come from.**  The public endpoint
+`GET /trade-api/v2/markets/{ticker}/orderbook` needs no API key and answers
+with `orderbook_fp`: `yes_dollars` and `no_dollars`, each a list of
+`[price_dollars, count_fp]`, both **bids**, ascending, the best one last
+(see the [Kalshi order book docs](https://docs.kalshi.com/getting_started/orderbook_responses)
+and [the fixed point representation](https://docs.kalshi.com/getting_started/fixed_point_migration)).
+A book has no asks: the ask of one side is the bid of the other, so a YES ask
+of 45 ¢ is a NO bid of 55 ¢.  A long YES is sold into the YES bid, so the
+size of the **YES bid** decides whether the exit was fillable; a long YES is
+bought from the YES ask, whose liquidity is the NO bid.  The prices and the
+sizes are parsed with `Decimal`, never with `float`.
+
+**It never gets in the way of an alert.**  The capture runs as a background
+task with a 5 s timeout *after* the alert was sent and the journal row was
+written.  A timeout, a 429 or a broken book means no sample - never a delayed
+alert and never a lost journal row.
+
+**It is off by default.**  Turn it on with
+
+```yaml
+depth:
+  enabled: true
+  csv: logs/depth.csv
+```
+
+and restart the bot.  Until then the file does not exist and the capture does
+not happen.
+
+**The reconciliation reads it back.**  With the sidecar in place the
+reconciliation gains eight columns *at the end* of its output
+(`depth_entry_recorded`, `depth_entry_price_cents`, `depth_entry_size`,
+`depth_exit_recorded`, `depth_exit_price_cents`, `depth_exit_size`,
+`depth_fill_verdict`, `depth_fill_note`), and `depth_verified` turns into
+`yes` only when the depth says the exit was fillable:
+
+```powershell
+.\.venv\Scripts\python.exe -m k15m.reconcile --logbook logs\alerts.csv --depth-file logs\depth.csv
+```
+
+The verdict is `fillable`, `not_fillable` or `unknown` - `unknown` for every
+alert that was fired before the capture existed.  **P0-1 is still open**: the
+alerts of the past have no depth, and the take profit is still booked from the
+target price rather than from the book.
+
+The read-only guard is not weakened by this: `GET /markets/{ticker}/orderbook`
+is the one path that was let through, every order, portfolio and cancel
+endpoint is still refused (`k15m/kalshi.py::_assert_read_only`), and the tests
+check both.
 
 ---
 
