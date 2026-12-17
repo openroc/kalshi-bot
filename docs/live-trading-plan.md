@@ -2,8 +2,11 @@
 
 This is the write-up of the risk review of 2026-12-16 and of what was done
 about it in the code.  It is deliberately explicit about what is **closed**
-and what is **not**: three of the five P0 items are still open, and two of
-them cannot be closed by code at all.
+and what is **not**: four of the five P0 items are still open (P0-1, P0-2,
+P0-4, P0-5).  Of those four, one needs new measurement (P0-1), one needs
+numbers that only you can authorize (P0-4), one needs a sample that is big
+enough to act on (P0-2), and one is a separate engineering project rather
+than a defect (P0-5).
 
 Nothing in this document changes what the bot does.  The bot still only
 alerts.  Every new capability is default-off, and the review that produced
