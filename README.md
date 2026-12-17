@@ -1450,12 +1450,23 @@ alert and never a lost journal row.
 **How a sample is matched to an alert.**  Because the capture happens *after*
 the alert, the sample of an alert lies a little *later* than the alert itself.
 The reader therefore looks **forward**: the entry sample of an alert is the
-first entry sample of that ticker at or after the alert (within 5 minutes),
-and the exit sample is the first exit sample of that ticker at or after the
-entry sample (within 2 hours).  A ticker that is alerted twice has two
-entries and two exits, and each alert gets its own pair.  When there is no
-sample in the window the answer is "no depth" - the sample of an earlier
-alert of the same ticker is a different book and is never borrowed.
+first entry sample of that ticker at or after the alert (within **60
+seconds**), and the exit sample is the first exit sample of that ticker at
+or after the entry sample (within 2 hours, and never past the expiry of the
+contract that the row says the position had - ``minutes_left``).  A ticker
+that is alerted twice has two entries and two exits, and the second alert
+does not take the entry of the first.  When there is no sample in the
+window the answer is "no depth" - the sample of an earlier alert of the
+same ticker is a different book and is never borrowed.
+
+One edge is left open on purpose: if the *same* ticker is alerted again
+less than a minute after an alert, the entry sample of that later alert can
+still fall into the 60 second window of the first one.  The window is kept
+short so that a missing capture cannot reach far, but a book captured in
+that second belongs to one of the two alerts and the journal does not say
+which.  Only a contract that was sold at its take profit has an exit to
+fill: a contract that was settled at the expiry was never sold into a book,
+so no exit sample is looked up for it.
 
 **A book of a live market, without the bot.**  `scripts/probe_depth.py` picks
 an open market, reads its book, prints the top of both sides and writes one
