@@ -48,6 +48,130 @@ LAZER_WS_URLS = (
     "wss://pyth-lazer-2.dourolabs.app/v1/stream",
 )
 
+# ---------------------------------------------------------------------
+# P1-2: the handshake storm.
+#
+# Nine assets share one gateway.  When every feed reconnected on its own
+# schedule the gateway saw a wave of handshakes and answered "HTTP 429";
+# the feeds answered that with the same wave again, because every feed
+# kept its own timer.  Three rules now apply to every feed of the
+# process:
+#
+#   * a shared pacer - two handshakes are never started closer together
+#     than ``_HANDSHAKE_GAP_S``, so the gateway sees a trickle,
+#   * a shared brake - one 429 stops *every* feed for the wait the
+#     server asked for (the gateway is shared, so its answer applies to
+#     all of us),
+#   * a jittered backoff - the wait grows exponentially, is randomised so
+#     the feeds do not wake up together, and the ``Retry-After`` of the
+#     server wins when it sends one.
+#
+# None of this changes *what* the bot does with a price; it only decides
+# how often a refused connection is retried.
+# ---------------------------------------------------------------------
+
+#: The smallest gap between two handshake attempts of this process.
+_HANDSHAKE_GAP_S = 2.0
+#: The first backoff after a refused connection.
+_BACKOFF_BASE_S = 3.0
+#: The ceiling of one backoff.  A gateway that answers 429 wants a long
+#: wait, not a short one.
+_BACKOFF_CAP_S = 300.0
+#: The random share of a wait that is added and taken away, so that nine
+#: feeds do not retry in the same second.
+_BACKOFF_JITTER = 0.35
+#: The same error is logged at most once per this many seconds per feed.
+_ERROR_LOG_INTERVAL_S = 60.0
+
+
+class _HandshakePacer:
+    """Serializes the handshake attempts of every feed of this process."""
+
+    def __init__(self, gap_s: float = _HANDSHAKE_GAP_S) -> None:
+        self._gap = float(gap_s)
+        self._lock = asyncio.Lock()
+        self._last = 0.0
+
+    async def wait(self) -> float:
+        """Block until this feed may start a handshake.  Returns the wait."""
+        async with self._lock:
+            now = time.monotonic()
+            delay = self._gap - (now - self._last)
+            if delay > 0:
+                await asyncio.sleep(delay)
+            self._last = time.monotonic()
+            return max(0.0, delay)
+
+
+class _GatewayBrake:
+    """A shared "the gateway is refusing us right now" brake."""
+
+    def __init__(self) -> None:
+        self._until = 0.0
+        self._lock = asyncio.Lock()
+
+    async def suspend(self, seconds: float) -> None:
+        async with self._lock:
+            self._until = max(self._until, time.monotonic() + max(0.0, seconds))
+
+    def remaining(self) -> float:
+        return max(0.0, self._until - time.monotonic())
+
+
+#: One pacer and one brake for the whole process (all nine assets).
+_PACER = _HandshakePacer()
+_BRAKE = _GatewayBrake()
+
+
+def _jittered(delay: float, factor: float = _BACKOFF_JITTER) -> float:
+    """A wait with a random share added and taken away."""
+    import random
+
+    base = max(0.0, delay)
+    spread = base * factor
+    return max(0.5, base + random.uniform(-spread, spread))
+
+
+def _retry_after_from_headers(headers: Any) -> Optional[float]:
+    """The wait a 429 asked for, in seconds (``None`` when it did not say)."""
+    if headers is None:
+        return None
+    try:
+        raw = headers.get("Retry-After") or headers.get("retry-after")
+    except Exception:  # noqa: BLE001 - a broken header must not kill the feed
+        return None
+    if not raw:
+        return None
+    from .kalshi import parse_retry_after
+
+    try:
+        return parse_retry_after(str(raw))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _retry_after_seconds(exc: BaseException) -> Optional[float]:
+    """
+    The wait the server asked for, when it sent one.
+
+    ``websockets`` puts the HTTP answer of a refused handshake into the
+    exception (``InvalidStatus``), so the ``Retry-After`` header of a
+    429 can be read.  ``None`` when the server did not say.
+    """
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    return _retry_after_from_headers(headers)
+
+
+def _is_rate_limited(exc: BaseException) -> bool:
+    """Was the connection refused because we asked too often?"""
+    status = getattr(exc, "status", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status", None)
+    if status == 429:
+        return True
+    return "429" in str(exc)
+
 
 class FeedMeta:
     """Everything we need to know about one Pyth feed."""
@@ -118,6 +242,9 @@ class PythFeed:
         self._history_buffer: List[str] = []
         self._history_rows = 0
         self._ws_index = 0
+        # The last refused connection: the text and when it was logged (P1-2).
+        self._last_error_text = ""
+        self._last_error_log_ts = 0.0
 
     # ---------------------------------------------------------- metadata
     async def resolve_meta(self, session: aiohttp.ClientSession) -> Optional[FeedMeta]:
@@ -227,26 +354,47 @@ class PythFeed:
         self._flush_history()
 
     # ------------------------------------------------------- websocket
+    async def _sleep(self, seconds: float) -> None:
+        """
+        A sleep that a stop can cut short.
+
+        The backoff waits are long (up to five minutes); a shutdown must
+        not have to wait for them.
+        """
+        deadline = time.monotonic() + max(0.0, seconds)
+        while not self._stopping:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            await asyncio.sleep(min(left, 0.5))
+
     async def _ws_loop(self, session: aiohttp.ClientSession) -> None:
         import websockets
 
-        delay = 3.0
+        delay = _BACKOFF_BASE_S
         while not self._stopping:
             if not self.api_key or not self.meta or self.meta.lazer_id is None:
-                await asyncio.sleep(delay)
-                delay = min(delay * 1.5, 60.0)
+                await self._sleep(delay)
+                delay = min(delay * 1.5, _BACKOFF_CAP_S)
+                continue
+            # The gateway is shared: when it refuses us, everybody waits.
+            brake = _BRAKE.remaining()
+            if brake > 0:
+                await self._sleep(min(brake, _BACKOFF_CAP_S))
                 continue
             # Rotate over the Lazer hosts so one broken host cannot block
             # the feed forever.
             url = self.ws_urls[self._ws_index % len(self.ws_urls)]
             self._ws_index = (self._ws_index + 1) % len(self.ws_urls)
+            # One handshake at a time for the whole process (P1-2).
+            await _PACER.wait()
             try:
                 headers = {"Authorization": f"Bearer {self.api_key}"}
                 async with websockets.connect(
                     url, additional_headers=headers, ping_interval=20, ping_timeout=20
                 ) as ws:
                     self.connected = True
-                    delay = 3.0
+                    delay = _BACKOFF_BASE_S
                     log.info("[%s] Pyth Lazer websocket connected (%s)", self.asset, url)
                     await self._send_subscribe(ws)
                     async for raw in ws:
@@ -258,9 +406,40 @@ class PythFeed:
             except Exception as exc:  # noqa: BLE001
                 self.connected = False
                 self.last_error = str(exc)
-                log.warning("[%s] Pyth websocket error (%s); retrying in %.0fs", self.asset, exc, delay)
-                await asyncio.sleep(delay)
-                delay = min(delay * 1.8, 60.0)
+                hint = _retry_after_seconds(exc)
+                wait = delay if hint is None else max(delay, hint)
+                wait = _jittered(wait)
+                if _is_rate_limited(exc):
+                    # The gateway is refusing us: every feed of this
+                    # process waits now, not only this one (P1-2).
+                    await _BRAKE.suspend(wait)
+                self._log_error(exc, wait)
+                await self._sleep(wait)
+                delay = min(delay * 1.8, _BACKOFF_CAP_S)
+
+    def _log_error(self, exc: BaseException, wait: float) -> None:
+        """
+        Log a refused connection - but not the same line 200 times an hour.
+
+        The old code logged every attempt; nine assets that are all
+        refused wrote a warning every few seconds and grew the log of the
+        machine by megabytes (22 MB on mac13 in two days).
+        """
+        message = str(exc)
+        now = time.time()
+        if (
+            message != self._last_error_text
+            or now - self._last_error_log_ts >= _ERROR_LOG_INTERVAL_S
+        ):
+            log.warning(
+                "[%s] Pyth websocket error (%s); retrying in %.0fs", self.asset, message, wait
+            )
+            self._last_error_text = message
+            self._last_error_log_ts = now
+        else:
+            log.debug(
+                "[%s] Pyth websocket error (%s); retrying in %.0fs", self.asset, message, wait
+            )
 
     async def _send_subscribe(self, ws) -> None:
         if not self.meta or self.meta.lazer_id is None:
@@ -357,12 +536,39 @@ class PythFeed:
         while not self._stopping:
             try:
                 if not self.api_key or not self.meta:
-                    await asyncio.sleep(delay)
+                    await self._sleep(delay)
+                    continue
+                # The gateway is shared: when it refuses us, everybody waits.
+                brake = _BRAKE.remaining()
+                if brake > 0:
+                    await self._sleep(min(brake, _BACKOFF_CAP_S))
                     continue
                 query = urlencode({"ids[]": self.meta.hermes_id, "parsed": "true"})
                 url = f"{self.rest_base}/updates/price/latest?{query}"
                 headers = {"Authorization": f"Bearer {self.api_key}"}
                 async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                    status = int(resp.status)
+                    if status == 429:
+                        # Rate limited: wait as long as the server says and
+                        # let the other feeds of this process wait too.
+                        hint = _retry_after_from_headers(resp.headers)
+                        wait = _jittered(max(delay, hint or 0.0))
+                        await _BRAKE.suspend(wait)
+                        self.last_error = "Pyth REST answered HTTP 429"
+                        log.warning("[%s] Pyth REST rate limited; waiting %.0fs", self.asset, wait)
+                        delay = min(delay * 1.8, _BACKOFF_CAP_S)
+                        await self._sleep(wait)
+                        continue
+                    if status == 403:
+                        # A 403 means this key may not read this feed.
+                        # Polling again in three seconds cannot change
+                        # that - it only fills the log.
+                        self.last_error = (
+                            "Pyth REST refused the key (HTTP 403) - this feed is not entitled"
+                        )
+                        log.warning("[%s] %s", self.asset, self.last_error)
+                        await self._sleep(_BACKOFF_CAP_S)
+                        continue
                     payload = await resp.json(content_type=None)
                 self.connected = True
                 for item in payload.get("parsed", []) or []:
@@ -378,7 +584,7 @@ class PythFeed:
             except Exception as exc:  # noqa: BLE001
                 self.last_error = str(exc)
                 log.debug("[%s] Pyth REST poll failed: %s", self.asset, exc)
-            await asyncio.sleep(delay)
+            await self._sleep(delay)
 
     # ------------------------------------------------------------- misc
     def load_history(self) -> None:
