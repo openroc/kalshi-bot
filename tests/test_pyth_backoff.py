@@ -113,6 +113,31 @@ def test_the_same_error_is_not_logged_over_and_over(caplog):
     assert len(warnings) == 2
 
 
+def test_every_handshake_is_counted(caplog):
+    """
+    The throttled error lines cannot show the load - the counter can.
+
+    The error lines are written once a minute, so a gateway that is hit
+    hard and one that is hit gently look the same in the log.  The
+    counter says how many handshakes were really tried.
+    """
+    feed = PythFeed(asset="btc", pyth_cfg={}, api_key="dummy")
+    with caplog.at_level(logging.INFO, logger="k15m.pyth"):
+        for _ in range(5):
+            feed._count_attempt()
+    # Nothing is written before a full minute has passed.
+    assert not [r for r in caplog.records if "handshakes" in r.getMessage()]
+
+    feed._attempts_window_start = time.time() - 61.0
+    with caplog.at_level(logging.INFO, logger="k15m.pyth"):
+        feed._count_attempt()
+    lines = [r for r in caplog.records if "handshakes" in r.getMessage()]
+    assert len(lines) == 1
+    assert ": 6" in lines[0].getMessage()
+    # The counter starts over after it has spoken.
+    assert feed._attempts == 0
+
+
 class _FakeRestResponse:
     def __init__(self, status: int) -> None:
         self.status = status

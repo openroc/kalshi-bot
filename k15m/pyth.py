@@ -245,6 +245,12 @@ class PythFeed:
         # The last refused connection: the text and when it was logged (P1-2).
         self._last_error_text = ""
         self._last_error_log_ts = 0.0
+        # How many handshakes this feed really tried (P1-2).  The error
+        # lines are throttled (the same error is written once a minute), so
+        # they cannot say how hard the gateway is being hit - this counter
+        # can.
+        self._attempts = 0
+        self._attempts_window_start = 0.0
 
     # ---------------------------------------------------------- metadata
     async def resolve_meta(self, session: aiohttp.ClientSession) -> Optional[FeedMeta]:
@@ -388,6 +394,7 @@ class PythFeed:
             self._ws_index = (self._ws_index + 1) % len(self.ws_urls)
             # One handshake at a time for the whole process (P1-2).
             await _PACER.wait()
+            self._count_attempt()
             try:
                 headers = {"Authorization": f"Bearer {self.api_key}"}
                 async with websockets.connect(
@@ -416,6 +423,28 @@ class PythFeed:
                 self._log_error(exc, wait)
                 await self._sleep(wait)
                 delay = min(delay * 1.8, _BACKOFF_CAP_S)
+
+    def _count_attempt(self) -> None:
+        """
+        Count one handshake and say how many this feed really tried (P1-2).
+
+        The error lines are throttled - the same error is written once a
+        minute - so they cannot show how hard the gateway is being hit.
+        This counter can: one line a minute and feed, with the number of
+        handshakes that were really tried.  It is the only honest measure
+        of the load the bot puts on the gateway.
+        """
+        now = time.time()
+        if not self._attempts_window_start:
+            self._attempts_window_start = now
+        self._attempts += 1
+        elapsed = now - self._attempts_window_start
+        if elapsed < 60.0:
+            return
+        log.info("[%s] websocket handshakes in the last %ds: %d",
+                 self.asset, int(elapsed), self._attempts)
+        self._attempts = 0
+        self._attempts_window_start = now
 
     def _log_error(self, exc: BaseException, wait: float) -> None:
         """
