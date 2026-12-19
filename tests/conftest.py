@@ -21,9 +21,17 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.fixture()
 def config(tmp_path) -> Config:
-    """The real config.yaml with an isolated (empty) runtime store."""
+    """
+    The real config.yaml with an isolated (empty) runtime store.
+
+    The machine-local overlay is **not** merged in: the tests have to
+    describe the shipped configuration, and a box that wrote a
+    ``config.local.yaml`` next to it must not change that.
+    """
     store = SettingsStore(tmp_path / "settings.json")
-    return Config.load(PROJECT_ROOT / "config.yaml", settings=store)
+    return Config.load(
+        PROJECT_ROOT / "config.yaml", settings=store, use_local_overlay=False
+    )
 
 
 @pytest.fixture()

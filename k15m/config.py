@@ -51,6 +51,7 @@ class Config:
         cls,
         path: str | os.PathLike = "config.yaml",
         settings: Optional[SettingsStore] = None,
+        use_local_overlay: bool = True,
     ) -> "Config":
         """
         Read the configuration, with the machine-local overlay on top.
@@ -60,6 +61,10 @@ class Config:
         directory of the de-duplication).  A file ``config.local.yaml``
         next to it is merged on top when it exists - it is in .gitignore
         and stays on the machine.  Without it nothing changes.
+
+        ``use_local_overlay=False`` reads the shared file **alone**.  The
+        tests use it: a box that turned the de-duplication on must not
+        change what the shipped configuration says.
         """
         p = Path(path)
         if not p.exists():
@@ -67,7 +72,7 @@ class Config:
         with p.open("r", encoding="utf-8") as fh:
             raw = yaml.safe_load(fh) or {}
         overlay_path = p.parent / LOCAL_CONFIG_NAME
-        if overlay_path.exists():
+        if use_local_overlay and overlay_path.exists():
             try:
                 with overlay_path.open("r", encoding="utf-8") as fh:
                     overlay = yaml.safe_load(fh) or {}

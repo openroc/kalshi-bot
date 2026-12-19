@@ -28,7 +28,9 @@ MAX_REQUESTS_PER_SECOND = 2.5
 
 
 def _config() -> Config:
-    return Config.load(PROJECT_ROOT / "config.yaml")
+    # The shared file alone: a machine-local overlay must not change what
+    # the shipped configuration says.
+    return Config.load(PROJECT_ROOT / "config.yaml", use_local_overlay=False)
 
 
 def test_every_enabled_asset_has_a_15m_series() -> None:

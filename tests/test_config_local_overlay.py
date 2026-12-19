@@ -56,3 +56,24 @@ def test_a_broken_overlay_is_reported(tmp_path):
         assert "config.local.yaml" in str(exc)
     else:  # pragma: no cover - the overlay must not be ignored silently
         raise AssertionError("a broken overlay must be reported")
+
+
+def test_the_shared_file_can_be_read_without_the_overlay(tmp_path):
+    """
+    The tests describe the shipped configuration.
+
+    A box that wrote a ``config.local.yaml`` next to it must not change
+    what the shared file says - otherwise the test suite would answer a
+    different question on every machine.
+    """
+    base = tmp_path / "config.yaml"
+    _write(base, "node:\n  id: ''\ndedup:\n  enabled: false\n")
+    _write(tmp_path / "config.local.yaml",
+           "node:\n  id: 'mac-13'\ndedup:\n  enabled: true\n")
+    config = Config.load(str(base), use_local_overlay=False)
+    assert config.get("node.id") == ""
+    assert config.get("dedup.enabled") is False
+    # The overlay itself still works when it is asked for.
+    overlaid = Config.load(str(base))
+    assert overlaid.get("node.id") == "mac-13"
+    assert overlaid.get("dedup.enabled") is True
