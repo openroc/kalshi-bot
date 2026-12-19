@@ -1827,10 +1827,18 @@ What this does **not** close:
   seven days free).  The bot watches the spot feeds (`Metal.XAU/USD` /
   `Metal.XAG/USD`); the basis gap of 0.36 % - 1.70 % against the official index
   cannot be removed from this side;
-* the switch is **off** in the shipped config, so the journal is still booked
-  from the bot's own reading.  **P0-2 is not closed by this** - the
-  reconciliation of the baseline (86 alerts) and of 2026-12-16 (51 alerts)
-  against the official settlement is still missing.
+* **P0-2 is not closed by this.**  The switch is **on** in the shipped config
+  since 2026-12-19, so a **new** live row is booked from Kalshi's own verdict
+  (`src=official`).  The rows of the past are **not** touched: the baseline
+  (86 alerts) and the day of 2026-12-16 (51 alerts) were booked from the bot's
+  own reading and have not been re-booked against the official settlement yet,
+  so the old statistics keep their old meaning.
+* **What was measured on 2026-12-19.**  All 1800 markets of the nine
+  15-minute series were asked for their status: the 1173 contracts whose
+  close had passed were **all** `finalized` by Kalshi - not one of them
+  "expired but not finalized".  The wait-and-fall-back path therefore could
+  not be observed in the field; it is covered by the unit tests
+  (`tests/test_p2_settlement.py`), not by a live row.
 
 ---
 
