@@ -352,16 +352,20 @@ def evaluate(
                 "sample that is big enough to act on."
             ),
             caveat=(
-                "the reconciliation is a sidecar: the journal itself is still "
-                "filled from the bot's reading.  The booking of Kalshi's own "
-                "result exists (settlement.use_official_result) but is off.  "
-                "The official sources themselves do exist and are served by "
-                "Kalshi (the CF Benchmarks REST passthrough and the "
-                "cfbenchmarks_value / pyth_value websocket channels) - a "
-                "client for them exists (k15m/official.py) but it is off by "
-                "default and has never been run against a live feed: it needs "
-                "the Kalshi API key of the account, an entitlement for the CF "
-                "passthrough and the paid Pyth feed ($1,000 a month)."
+                "the journal books Kalshi's own result since 2026-12-19 "
+                "(settlement.use_official_result is on), so a new row is "
+                "settled on the verdict of the exchange and not on the bot's "
+                "reading - the rows of the past still carry the bot's reading "
+                "(the reconciliation of 301 rows over 299 contracts: 74 "
+                "agree, 3 disagree, -300c).  The price FEED the bot reads is "
+                "still not the reference the exchange settles against, and "
+                "that half is still open.  The official sources themselves do "
+                "exist and are served by Kalshi (the CF Benchmarks REST "
+                "passthrough and the cfbenchmarks_value / pyth_value websocket "
+                "channels) - a client for them exists (k15m/official.py) but it "
+                "is off by default and has never been run against a live feed: "
+                "it needs the Kalshi API key of the account, an entitlement "
+                "for the CF passthrough and the paid Pyth feed ($1,000 a month)."
             ),
         ),
         P0Item(

@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The launchd job of the Kalshi alert bot (macOS).
+
+  This file is the template: `deploy/setup_macos.sh` fills in the two
+  placeholders below (the repository and the home directory) and installs
+  the result as ~/Library/LaunchAgents/com.openroc.kalshi-bot.plist.
+
+  Two things changed on 2026-12-19 (P1-5):
+
+  * the standard error does NOT go into logs/bot.stderr.log any more.
+    launchd opens that file once and never rotates it - it was 22.2 MB and
+    growing, one line per rate limit warning.  The bot writes its standard
+    error into that file itself now and rotates it by size
+    (k15m/logrotate.py).  What launchd keeps is the file of the launcher
+    itself: the lines of the interpreter before the bot took over, and
+    anything that is written to the file descriptor directly.
+  * everything else is unchanged: the same label, the same command, the
+    same working directory, the same environment.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.openroc.kalshi-bot</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__REPO__/.venv/bin/python</string>
+        <string>-u</string>
+        <string>-m</string>
+        <string>k15m.main</string>
+        <string>--mode</string>
+        <string>live</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__REPO__</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>SSL_CERT_FILE</key>
+        <string>/etc/ssl/cert.pem</string>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <key>StandardOutPath</key>
+    <string>__REPO__/logs/launchd.stdout.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>__REPO__/logs/launchd.stderr.log</string>
+</dict>
+</plist>

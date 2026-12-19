@@ -26,9 +26,15 @@ from typing import Any, Dict, List, Optional
 
 from .config import Config
 from .depth import DEFAULT_DEPTH_CSV, DepthRecorder
+from .dedup import build_dedup
 from .engine import Engine
 from .kalshi import KalshiClient, KalshiStream, MarketBook, ContractManager
 from .logbook import Logbook
+from .logrotate import (
+    RotatingTextStream,
+    install_stderr_rotation,
+    rotate_if_oversized,
+)
 from .macro import ComexProvider, DxyProvider, EconomicCalendar
 from .node import alert_enabled, resolve_node_id
 from .official import OfficialReferenceClient
@@ -445,6 +451,10 @@ async def run_live(args: argparse.Namespace) -> int:
     # read the same config and would then have the same name.
     node_id = resolve_node_id(config)
     may_alert = alert_enabled(config)
+    # The shared place that keeps the two boxes from alerting the same
+    # contract twice (P1-6).  It is off unless the configuration asks for
+    # it, and it fails open.
+    dedup = build_dedup(config, node_id=node_id)
 
     engine = Engine(
         config=config,
@@ -456,12 +466,18 @@ async def run_live(args: argparse.Namespace) -> int:
         archived_rows=archived_rows,
         node_id=node_id,
         alert_enabled=may_alert,
+        dedup=dedup,
     )
     log.info(
         "this machine is node %s%s",
         node_id or "-",
         "" if may_alert else " (muted: it records, but it does not alert)",
     )
+    if dedup is not None:
+        log.info("the de-duplication of the second box is on (%s)",
+                 type(dedup).__name__)
+    else:
+        log.info("the de-duplication of the second box is off")
 
     # The recorder can be switched on from config.yaml (logging section).
     record_path = args.record
@@ -881,6 +897,59 @@ def _resolve_mode(args: argparse.Namespace) -> str:
     return mode
 
 
+def _stderr_rotation_settings(args: argparse.Namespace) -> tuple:
+    """
+    Where the standard error of the process goes when it is a file (P1-5).
+
+    Under launchd the standard error of the process is written into
+    ``logs/bot.stderr.log`` and launchd never rotates it - that file was
+    22.2 MB and growing on 2026-12-19.  The bot writes it into a file of
+    its own instead and rotates it by size.
+
+    The console is left alone: a run in a terminal still prints to the
+    terminal.
+    """
+    path = "logs/bot.stderr.log"
+    max_bytes = 5 * 1_000_000
+    backups = 3
+    try:
+        config = Config.load(args.config, settings=None)
+    except Exception:  # noqa: BLE001 - logging must never stop the bot
+        config = None
+    if config is not None:
+        path = str(config.get("logging.stderr_file", path) or "")
+        max_bytes = int(config.get("logging.stderr_max_mb", 5) or 5) * 1_000_000
+        backups = int(config.get("logging.stderr_backups", 3) or 0)
+    return path, max_bytes, backups
+
+
+def _install_stderr_rotation(args: argparse.Namespace) -> Optional[RotatingTextStream]:
+    """
+    Put the standard error of the process into a rotating file.
+
+    Only when the standard error is not a terminal: a run in a terminal
+    keeps its console.  The file that is already there is *moved* aside
+    when it is too big - it is never truncated.
+    """
+    try:
+        if sys.stderr is None or sys.stderr.isatty():
+            return None
+    except (AttributeError, ValueError):
+        return None
+    path, max_bytes, backups = _stderr_rotation_settings(args)
+    if not path:
+        return None
+    try:
+        rotate_if_oversized(path, max_bytes)
+        stream = install_stderr_rotation(path, max_bytes=max_bytes, backups=backups)
+    except OSError as exc:  # noqa: BLE001
+        print(f"could not open the stderr log {path}: {exc}", file=sys.__stderr__)
+        return None
+    log.info("the standard error goes into %s (rotated at %d bytes, %d backups)",
+             path, max_bytes, backups)
+    return stream
+
+
 def _log_file_settings(args: argparse.Namespace) -> tuple:
     """
     Where the rotating log file goes.
@@ -904,8 +973,11 @@ def _log_file_settings(args: argparse.Namespace) -> tuple:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
-    _setup_logging(args.log_level, *_log_file_settings(args))
     args.mode = _resolve_mode(args)
+    # Before the logging is set up: the console handler of ``logging`` binds
+    # the standard error that is there when it is created (P1-5).
+    _install_stderr_rotation(args)
+    _setup_logging(args.log_level, *_log_file_settings(args))
 
     if args.mode == "demo":
         return run_demo(args)

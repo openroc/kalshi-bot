@@ -974,8 +974,14 @@ default).
 | `depth.csv` | Where the depth samples go (default `logs/depth.csv`). |
 | `logging.record_max_mb` | The raw recording is rotated when it grows past this size (default **64** MB, see 7.11). `0` = never rotate. |
 | `logging.record_backups` | How many rotated segments are kept next to the live recording file (default **3**). The oldest one is deleted. |
+| `logging.stderr_file` | Where the standard error of the process goes when it is not a terminal (default `logs/bot.stderr.log`); it is rotated by size and the file that is already there is moved aside, never truncated. Empty = leave the standard error alone (see 7.11). |
+| `logging.stderr_max_mb` / `logging.stderr_backups` | The size at which that file is rotated (default **5** MB) and how many old ones are kept (default **3**). |
+| `dedup.enabled` | Whether the second box is kept quiet for a contract the first box already alerted on (see 7.11). **Off by default.** A broken configuration logs a warning and stays off. |
+| `dedup.backend` | `file` (the shared place is a directory this machine writes) or `ssh` (the shared place lives on the other box; `scripts/claim_alert.py` makes the atomic claim there). |
+| `dedup.directory` / `dedup.ttl_s` / `dedup.timeout_s` | The shared place, how long a claim silences the other box (default 900 s) and how long the ssh backend waits (default 15 s). |
+| `dedup.host` / `dedup.remote_cwd` / `dedup.script` / `dedup.python` | The other box, the working directory of the remote command, the script that claims there and its python - the ssh backend only. |
 | `settlement.min_minutes_left` | No new alert is advised with less than this many minutes left on the contract - Kalshi rejects orders that are placed close to the close (`MARKET_INACTIVE`). `0` = no guard. **`2` in the shipped config, and it cuts nothing today** (the dip setup already needs 4 minutes); see 7.12. |
-| `settlement.use_official_result` | Book Kalshi's own result of a closed contract instead of the bot's own reading of the price at the close. **Off by default** - with it on, the bot waits for the finalization of the market and books its verdict (see 7.12). |
+| `settlement.use_official_result` | Book Kalshi's own result of a closed contract instead of the bot's own reading of the price at the close. **Off by default in the code** - with it on, the bot waits for the finalization of the market and books its verdict (see 7.12). **On in the shipped config since 2026-12-19.** |
 | `settlement.official_grace_s` | How long the bot waits for Kalshi to finalize a closed contract before it settles the alert from its own price and says so in the notes (default `120` s). |
 | `node.id` | The name of this machine in the alerts and in the notes of the journal (see 7.11). **Do not write it into the shared `config.yaml`** - both machines read the same file and would then have the same name. Use the environment variable `K15M_NODE_ID` instead. |
 | `node.alert_enabled` | `false` lets this machine record and measure but send no Telegram alert - the way to stop the second box from doubling every signal (see 7.11). `true` (the default) sends everything. |
@@ -1045,6 +1051,20 @@ settlement_price, outcome, pnl_cents, notes`
 
 `outcome` is `tp` (take-profit hit), `win`, `loss` or `unknown`;
 `pnl_cents` is the paper profit in cents per contract.
+
+The **notes** column carries a few markers that are appended at the end, so the
+reason of the alert stays in front where the report reads it:
+
+| marker | what it means |
+|---|---|
+| `node=<name>` | which machine raised the alert (see 7.11) |
+| `src=official` | the row was settled on **Kalshi's own result** |
+| `src=bot` | the row was settled on the bot's own reading of the price |
+| `src=tp_exit` | the row was closed by the take-profit rule |
+
+`src=` was added on 2026-12-19 (P1-3 / P2-1).  A row without the marker is an
+older row and is read the way it always was - the report and the statistics of
+the old journals do not change.
 
 ### 7.1 Showing the P/L detail (read-only, works next to a running bot)
 
@@ -1671,6 +1691,68 @@ To stop the second box from doubling every signal, set
 recording and measuring, but sends no alert.  The limits of 7.10 count per
 machine, so the two boxes may together advise more than one machine would.
 
+**The standard error of the process is rotated (P1-5).**  Under launchd the
+standard error goes into a file that launchd never rotates - on the mac13 box
+it was 22.2 MB and growing on 2026-12-19.  The bot now writes it into a file
+of its own (`logging.stderr_file`, default `logs/bot.stderr.log`) and rotates
+it by size (`logging.stderr_max_mb`, 5 MB; `logging.stderr_backups`, 3).  The
+file that is already there is **moved aside, never truncated**, and a run in a
+terminal keeps its console: the switch only applies when the standard error is
+not a terminal.  `deploy/setup_macos.sh` installs the launchd job that goes
+with it (`deploy/com.openroc.kalshi-bot.plist`) and moves the old
+`logs/bot.stderr.log` to `logs/bot.stderr.log.pre-<stamp>` before the first
+start.
+
+**The second box stays quiet for the same contract (P1-6).**  Both boxes watch
+the same nine assets, so both of them can reach the same contract in the same
+quarter hour.  The claim is made **per contract**: the first box that claims
+it sends the alert, the other one stays quiet for the life of the claim
+(`dedup.ttl_s`, 900 s - a contract lives for 15 minutes).
+
+* it is **off by default** (`dedup.enabled: false`): a bot that runs alone
+  behaves exactly as before;
+* it **fails open**: a shared place that cannot be reached or written never
+  silences a signal - the alert goes through.  (A claim that is *busy* is not a
+  failure: somebody is claiming that very contract, and that is what "stay
+  quiet" means.);
+* two backends: `file` - the shared place is a directory this machine can
+  write (the box that owns it); `ssh` - the shared place lives on the other
+  box and the remote script `scripts/claim_alert.py` makes the atomic claim
+  there (`dedup.host`, `dedup.remote_cwd`, `dedup.script`, `dedup.python`);
+* a configuration that asks for a de-duplication it cannot build (no
+  directory, no host) logs a warning and stays off - it never stops the bot.
+
+What is only true on one machine - its name, the shared directory - does not
+belong in the shared `config.yaml`.  A file **`config.local.yaml`** next to it
+is merged on top when it exists (it is in `.gitignore` and stays on the
+machine):
+
+```yaml
+# config.local.yaml on the mac13 box
+node:
+  id: "mac-13"
+dedup:
+  enabled: true
+  backend: "file"
+  directory: "/Users/roc/code/kalshi-alerts/state/dedup"
+```
+
+```yaml
+# config.local.yaml on the Windows box - the same directory, reached by ssh
+node:
+  id: "win-box"
+dedup:
+  enabled: true
+  backend: "ssh"
+  host: "roc@mac13"
+  remote_cwd: "/Users/roc/code/kalshi-alerts"
+  directory: "/Users/roc/code/kalshi-alerts/state/dedup"
+  script: "scripts/claim_alert.py"
+  python: ".venv/bin/python"
+```
+
+Without that file nothing changes - the bot behaves exactly as it did.
+
 ### 7.12 The rules of the exchange (P2-1)
 
 Kalshi does not settle a 15-minute contract against the price the bot happens
@@ -1711,7 +1793,7 @@ What the bot does with them:
   bucket is exactly one contract), otherwise the per-window alert quota does
   not line up with the contract quarters (`:00 / :15 / :30 / :45`).  The bot
   warns at startup when it does not; it does not change the behaviour.
-* **The official settlement - off by default**
+* **The official settlement - on since 2026-12-19**
   (`settlement.use_official_result`): with the switch on, a live alert waits
   for Kalshi to finalize the market and books *Kalshi's* verdict instead of
   the bot's own reading of the price at the close.  Until the market is
@@ -1722,6 +1804,14 @@ What the bot does with them:
   columns.  A series the bot does not know (SPX, WTI, copper) gets no
   benchmark name at all: the note says `Kalshi official settlement` instead of
   the benchmark of another series.
+
+  The switch reads **Kalshi's own result** from the public endpoint
+  `GET /markets/{ticker}` - no API key is needed for it.  The row says where
+  its verdict came from: `src=official` when the exchange finalized the
+  market, `src=bot` when the bot had to fall back to its own reading, and
+  `src=tp_exit` when the take-profit rule closed the contract before that.
+  **This changes the booking basis of the live journal**: the P/L of a run is
+  no longer the bot's own reading, and the rows of the past are not touched.
 
 What this does **not** close:
 
@@ -1800,6 +1890,20 @@ reference is worse than no reference.
 all - a run against a live feed.  The client has never read a live
 `cfbenchmarks_value` or `pyth_value` message, so nothing about it is proven
 in production.
+
+**What a machine is missing right now (P2-2).**  `scripts/diagnose_sources.py`
+answers that question without asking for anything and without printing a
+secret:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\diagnose_sources.py --config config.yaml
+```
+
+It reports, for every key the bot can use, **whether it is set and how long it
+is** - never the value - and it lists the switches of the configuration that
+decide what the bot does with the sources.  It exits with `1` when something
+is missing, so a health check can use it.  `--probe` additionally asks the
+public Kalshi endpoint for one market (`--ticker`), which needs no key.
 
 ---
 

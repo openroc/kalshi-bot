@@ -61,6 +61,60 @@ OFFICIAL_SETTLEMENT_MARKERS = (
     OFFICIAL_SETTLEMENT_MARKER,
 )
 
+# ---------------------------------------------------------------------
+# The settlement source of a row (P1-3)
+# ---------------------------------------------------------------------
+#: The journal keeps its 21 columns, so the settlement source of a row has
+#: to travel inside the ``notes`` column.  It is written as a token
+#: ``src=<source>`` at the end of the notes - the notes are separated by
+#: ``"; "``, and only the three values below are accepted, so a sentence that
+#: happens to contain the text "src=" cannot be mistaken for a marker.
+SETTLEMENT_SOURCE_PREFIX = "src="
+
+#: The row was booked from Kalshi's own finalized result.
+SETTLEMENT_SOURCE_OFFICIAL = "official"
+
+#: The row was booked from the bot's own reading of the price at the close.
+SETTLEMENT_SOURCE_BOT = "bot"
+
+#: The row was closed by the take profit (the bot's own exit).
+SETTLEMENT_SOURCE_TP_EXIT = "tp_exit"
+
+#: Every value the ``src=`` marker may carry.
+SETTLEMENT_SOURCES = (
+    SETTLEMENT_SOURCE_OFFICIAL,
+    SETTLEMENT_SOURCE_BOT,
+    SETTLEMENT_SOURCE_TP_EXIT,
+)
+
+
+def settlement_source_marker(source: str) -> str:
+    """The note that carries the settlement source of a row."""
+    value = str(source or "").strip().lower()
+    if value not in SETTLEMENT_SOURCES:
+        return ""
+    return f"{SETTLEMENT_SOURCE_PREFIX}{value}"
+
+
+def parse_settlement_source(notes: Any) -> str:
+    """
+    The settlement source carried by a ``notes`` cell.
+
+    Returns one of :data:`SETTLEMENT_SOURCES` or an empty string when the
+    notes carry no marker (every row that was written before 2026-12-19).
+    """
+    text = str(notes or "")
+    if not text:
+        return ""
+    for token in text.replace("\n", " ").split(";"):
+        token = token.strip()
+        if not token.startswith(SETTLEMENT_SOURCE_PREFIX):
+            continue
+        value = token[len(SETTLEMENT_SOURCE_PREFIX):].strip().lower()
+        if value in SETTLEMENT_SOURCES:
+            return value
+    return ""
+
 
 class Logbook:
     """Append-only CSV journal with in-place updates of alert rows."""

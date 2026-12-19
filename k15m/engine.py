@@ -38,7 +38,15 @@ from .depth import parse_orderbook
 from .filters import FilterInputs, evaluate_all
 from .indicators import PriceSeries, correlation, trend_from_bars
 from .kalshi import Contract, parse_contract
-from .logbook import OFFICIAL_RESULT_NOTE, OFFICIAL_SETTLEMENT_MARKER, Logbook
+from .logbook import (
+    OFFICIAL_RESULT_NOTE,
+    OFFICIAL_SETTLEMENT_MARKER,
+    SETTLEMENT_SOURCE_BOT,
+    SETTLEMENT_SOURCE_OFFICIAL,
+    SETTLEMENT_SOURCE_TP_EXIT,
+    Logbook,
+    settlement_source_marker,
+)
 from .node import node_tag
 from .reclaim import alert_fields, official_outcome, ticker_close_time, unsettled_rows
 from .risk import RiskBook, RiskLimits
@@ -129,6 +137,24 @@ def _alert_ts_of(row: Dict[str, str]) -> Optional[float]:
     return ts
 
 
+def _with_source_marker(notes: Any, source: str) -> str:
+    """
+    Append the settlement source of a row to its notes (P1-3).
+
+    The journal keeps its 21 columns, so the source travels as a ``src=``
+    token inside the notes.  The token is appended, never put in front: the
+    notes are read by the reporting code and the old markers have to stay
+    where they are.
+    """
+    marker = settlement_source_marker(source)
+    if not marker:
+        return str(notes or "")
+    text = str(notes or "").strip()
+    if marker in text:
+        return text
+    return f"{text}; {marker}" if text else marker
+
+
 @dataclass
 class ActiveAlert:
     """An alert we sent and are still watching (TP / settlement)."""
@@ -187,6 +213,7 @@ class Engine:
         node_id: str = "",
         alert_enabled: bool = True,
         official_client: Optional[Any] = None,
+        dedup: Optional[Any] = None,
     ) -> None:
         self.config = config
         self.settings = settings
@@ -218,6 +245,10 @@ class Engine:
         # A machine that is told to stay quiet records everything but
         # sends nothing, so the second box does not double every signal.
         self.alert_enabled = bool(alert_enabled)
+        # The shared place that says whether the other box already alerted
+        # for this contract (P1-6).  ``None`` = there is none: the bot
+        # behaves exactly as before.
+        self.dedup = dedup
         # Live mode freezes the prices of a pass before it evaluates the
         # setups, so the recording holds exactly the numbers the decision
         # was made on.  A replay gets those numbers from the tick marker
@@ -1463,6 +1494,23 @@ class Engine:
             )
             return decision.reason
 
+        # ---- the other machine (P1-6) ---------------------------------
+        # The claim is taken *after* the risk layer said yes and *before*
+        # the alert is sent: a signal that the risk layer blocks must not
+        # silence the other box, and a signal that is a duplicate must not
+        # be sent twice.  The claim fails open - when the shared place
+        # cannot be reached the alert goes through.
+        if self.dedup is not None:
+            claim = self.dedup.claim(contract.ticker)
+            if not claim.claimed:
+                log.info(
+                    "[%s] %s: not advised - %s",
+                    asset,
+                    setup,
+                    claim.reason,
+                )
+                return claim.reason
+
         # Safety net for any setup that would quote an unreachable target:
         # a binary pays at most 100c, so a take profit above that can never be
         # filled.  Hold to expiry instead of sending a dead instruction.
@@ -1751,6 +1799,8 @@ class Engine:
             "(finalized) - the bot was offline when the contract expired"
         )
         notes = f"{notes}; {note}" if notes else note
+        # The settlement source travels with the row (P1-3).
+        notes = _with_source_marker(notes, SETTLEMENT_SOURCE_OFFICIAL)
         self.logbook.update_alert(
             {
                 "ticker": str(row.get("ticker", "") or ""),
@@ -1825,6 +1875,11 @@ class Engine:
                                     "odds_at_tp": ask,
                                     "outcome": "tp",
                                     "pnl_cents": alert.tp_cents,
+                                    # The exit is the settlement source of
+                                    # this row (P1-3).
+                                    "notes": _with_source_marker(
+                                        alert.notes, SETTLEMENT_SOURCE_TP_EXIT
+                                    ),
                                 },
                             )
                         except OSError as exc:
@@ -1965,7 +2020,16 @@ class Engine:
                             if source_note:
                                 note = f"{note} - {source_note}"
                             notes = str(alert.notes or "").strip()
-                            updates["notes"] = f"{notes}; {note}" if notes else note
+                            notes = f"{notes}; {note}" if notes else note
+                            # The row was booked from Kalshi's own result -
+                            # unless the take profit closed it first, then the
+                            # exit is the source of the row.
+                            notes = _with_source_marker(
+                                notes,
+                                SETTLEMENT_SOURCE_TP_EXIT
+                                if final == "tp" else SETTLEMENT_SOURCE_OFFICIAL,
+                            )
+                            updates["notes"] = notes
                             if not alert.claimed and settlement_price is not None:
                                 # A live alert also knows the price the bot
                                 # read itself.  It stays in its own column,
@@ -1991,6 +2055,13 @@ class Engine:
                                 )
                             elif source_note:
                                 notes = f"{notes}; {source_note}" if notes else source_note
+                            if final == "tp":
+                                # The take profit closed the row (P1-3).
+                                notes = _with_source_marker(notes, SETTLEMENT_SOURCE_TP_EXIT)
+                            elif final in ("win", "loss"):
+                                # The row was booked from the bot's own reading
+                                # of the price at the close (P1-3).
+                                notes = _with_source_marker(notes, SETTLEMENT_SOURCE_BOT)
                             if notes:
                                 updates["notes"] = notes
                         self.logbook.update_alert(

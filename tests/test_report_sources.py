@@ -190,7 +190,12 @@ def test_the_json_says_where_every_row_came_from():
 
 # ------------------------------------------------------- the engine's note
 def test_the_engine_note_is_byte_identical(config, tmp_path):
-    """The note text must not change - old journal rows are detected by it."""
+    """The note text must not change - old journal rows are detected by it.
+
+    Since 2026-12-19 the note is followed by the settlement source of the
+    row (``src=official``).  The sentence itself stays byte identical: a
+    row that was written before the marker existed is still detected by it.
+    """
     logbook = Logbook(tmp_path / "alerts.csv")
     logbook.add_alert({
         "alert_ts": 1_797_135_300.0,
@@ -215,7 +220,8 @@ def test_the_engine_note_is_byte_identical(config, tmp_path):
     assert booked[0]["notes"] == (
         "price -0.31% vs target 1460.95; "
         f"official settlement backfilled {stamp} from Kalshi result=no "
-        "(finalized) - the bot was offline when the contract expired"
+        "(finalized) - the bot was offline when the contract expired; "
+        "src=official"
     )
     assert booked[0]["outcome"] == "loss"
     assert booked[0]["pnl_cents"] == "-12.0"

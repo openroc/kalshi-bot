@@ -157,7 +157,15 @@ settlement:
   # settlement is a sidecar (see README "The settlement basis").  With it
   # on, the bot waits for Kalshi to finalize the market and books its
   # verdict - the same basis the exchange settles on.
-  use_official_result: false
+  #
+  # ON since 2026-12-19 (P2-1).  The official result is read from the
+  # PUBLIC endpoint GET /markets/{ticker} - no API key is needed for it.
+  # A row booked this way carries "src=official" in its notes; a row that
+  # had to fall back to the bot's own price carries "src=bot", and a row
+  # that was closed by the take-profit rule carries "src=tp_exit".
+  # Turning this on changes the booking basis of the live journal: the
+  # P/L of a run is no longer the bot's own reading.
+  use_official_result: true
   # How long the bot waits for that finalization before it falls back to
   # its own price (and says so in the notes).  Kalshi finalizes within
   # seconds; 120 s is only a safety net.
@@ -1115,6 +1123,16 @@ logging:
   # Rotate at 5 MB, keep 3 old files (bot.log.1 ... bot.log.3).
   log_max_mb: 5
   log_backups: 3
+  # The standard error of the process (P1-5).  Under launchd the standard
+  # error is written into a file that launchd never rotates - on mac13 it
+  # was 22.2 MB and growing on 2026-12-19.  The bot writes it into a file
+  # of its own and rotates it by size; the file that is already there is
+  # MOVED aside (never truncated) when it is too big.  A run in a terminal
+  # keeps its console: the switch only applies when the standard error is
+  # not a terminal.  Set it to "" to leave the standard error alone.
+  stderr_file: "logs/bot.stderr.log"
+  stderr_max_mb: 5
+  stderr_backups: 3
   # How often (seconds) the bot logs one "what am I watching and why did I
   # not alert" line per asset.  0 turns those lines off.
   watch_summary_s: 60
@@ -1156,3 +1174,51 @@ logging:
 # node:
 #   id: ""            # e.g. "win-box" / "mac-13"
 #   alert_enabled: true   # false: this machine records but sends no alert
+
+# ---------------------------------------------------------------------
+# The de-duplication of the two boxes (P1-6).
+#
+# Both boxes watch the same nine assets, so both of them can reach the
+# same contract in the same quarter hour.  The claim is made PER CONTRACT:
+# the first box that claims a contract sends the alert, the other one
+# stays quiet for the lifetime of the claim (ttl_s).  A claim that cannot
+# be made - the shared place is unreachable, the directory cannot be
+# written - FAILS OPEN: the alert goes through.  A signal is never
+# silenced by a broken lock.
+#
+# OFF by default: a bot that runs alone behaves exactly as before.
+# A configuration that asks for a de-duplication it cannot build (no
+# directory, no host) logs a warning and stays off - it never stops the
+# bot.
+#
+# Two backends:
+#   file - the shared place is a directory this machine can write.
+#          The box that OWNS the directory uses this one.
+#   ssh  - the shared place lives on another machine and is reached over
+#          ssh: the remote script does the atomic claim.  This is what
+#          the Windows box uses to share the mac13 directory.
+#          remote_cwd is the working directory of the remote command (the
+#          repository of the other box) - it makes a relative script path
+#          resolve.
+# ---------------------------------------------------------------------
+dedup:
+  enabled: false
+  # "file" or "ssh"
+  backend: "file"
+  # The directory that holds the claims (the shared place).
+  directory: ""
+  # How long a claim silences the other box (seconds).  A contract lives
+  # for 15 minutes, so 900 s covers it.
+  ttl_s: 900
+  # How long the ssh backend waits for the other box (seconds).
+  timeout_s: 15
+  # ---- the ssh backend only ----
+  # The other box, e.g. "roc@mac13".
+  host: ""
+  # The working directory of the remote command (the repository there).
+  remote_cwd: ""
+  # The script that makes the claim on the other box.  A relative path
+  # only resolves when remote_cwd is set.
+  script: "scripts/claim_alert.py"
+  # The python of the other box.
+  python: "python3"

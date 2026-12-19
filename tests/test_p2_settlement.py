@@ -417,7 +417,9 @@ def test_a_grace_of_zero_does_not_wait(config, tmp_path):
 def test_without_the_switch_the_alert_is_booked_from_the_bots_price(config, tmp_path, monkeypatch):
     """The default is unchanged: the bot books its own reading."""
     _evaluators(monkeypatch)
-    assert config.get("settlement.use_official_result", False) is False
+    # The switch is on in the shipped config since 2026-12-19 (P2-1); this
+    # test is about the branch without it.
+    config.raw["settlement"]["use_official_result"] = False
     engine, client = _engine(config, tmp_path, now=1500.0, close_time=1900.0)
     asyncio.run(engine.tick(1500.0))
     asyncio.run(engine.check_open_alerts(1901.0))
@@ -426,3 +428,13 @@ def test_without_the_switch_the_alert_is_booked_from_the_bots_price(config, tmp_
     assert rows[0]["settlement_price"] == "2650.0"
     assert "official Kalshi result" not in rows[0]["notes"]
     assert client.calls == 0     # no market was read at all
+
+
+def test_the_shipped_config_books_the_official_result(config):
+    """P2-1: the shipped config settles on the result of the exchange."""
+    assert config.get("settlement.use_official_result", False) is True
+
+
+def test_the_shipped_config_keeps_the_dedup_off(config):
+    """P1-6: the de-duplication of the two boxes is off until it is asked for."""
+    assert config.get("dedup.enabled", False) is False

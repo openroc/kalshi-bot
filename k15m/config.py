@@ -17,6 +17,9 @@ import yaml
 
 from .settings_store import SETTING_ALIASES, SettingsStore
 
+#: The machine-local overlay of config.yaml (not in git).
+LOCAL_CONFIG_NAME = "config.local.yaml"
+
 
 def deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
     """Recursively merge `override` into a copy of `base`."""
@@ -49,11 +52,29 @@ class Config:
         path: str | os.PathLike = "config.yaml",
         settings: Optional[SettingsStore] = None,
     ) -> "Config":
+        """
+        Read the configuration, with the machine-local overlay on top.
+
+        ``config.yaml`` is shared by every box, so it cannot hold what is
+        only true on one of them (the name of the machine, the shared
+        directory of the de-duplication).  A file ``config.local.yaml``
+        next to it is merged on top when it exists - it is in .gitignore
+        and stays on the machine.  Without it nothing changes.
+        """
         p = Path(path)
         if not p.exists():
             raise FileNotFoundError(f"config file not found: {p}")
         with p.open("r", encoding="utf-8") as fh:
             raw = yaml.safe_load(fh) or {}
+        overlay_path = p.parent / LOCAL_CONFIG_NAME
+        if overlay_path.exists():
+            try:
+                with overlay_path.open("r", encoding="utf-8") as fh:
+                    overlay = yaml.safe_load(fh) or {}
+            except (OSError, yaml.YAMLError) as exc:
+                raise ValueError(f"could not read {overlay_path}: {exc}") from exc
+            if isinstance(overlay, dict):
+                raw = deep_merge(raw, overlay)
         return cls(raw, settings=settings, path=str(p))
 
     # ----------------------------------------------------------- getters

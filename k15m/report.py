@@ -45,7 +45,13 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-from .logbook import OFFICIAL_SETTLEMENT_MARKERS
+from .logbook import (
+    OFFICIAL_SETTLEMENT_MARKERS,
+    SETTLEMENT_SOURCE_BOT,
+    SETTLEMENT_SOURCE_OFFICIAL,
+    SETTLEMENT_SOURCE_TP_EXIT,
+    parse_settlement_source,
+)
 
 # ---------------------------------------------------------------- reading
 
@@ -180,11 +186,24 @@ def settlement_source(row: Dict[str, str]) -> str:
       settlement.  A row can carry an official note *and* be a tp - the exit
       happened first, so it stays an exit.
     * ``none``    - the row is still open or was booked as ``unknown``.
+
+    Since 2026-12-19 a row carries its source as a ``src=`` token in the
+    notes (P1-3).  That token is authoritative for a closed row; a row that
+    was written before it (no token) is read the way it always was, from the
+    outcome and the old note markers.
     """
     outcome = outcome_of(row)
     if outcome == "tp":
         return "tp_exit"
     notes = str(row.get("notes", "") or "")
+    marked = parse_settlement_source(notes)
+    if marked and outcome in ("win", "loss"):
+        if marked == SETTLEMENT_SOURCE_OFFICIAL:
+            return SETTLEMENT_SOURCE_OFFICIAL
+        if marked == SETTLEMENT_SOURCE_BOT:
+            return SETTLEMENT_SOURCE_BOT
+        if marked == SETTLEMENT_SOURCE_TP_EXIT:
+            return SETTLEMENT_SOURCE_TP_EXIT
     if any(marker in notes for marker in OFFICIAL_SETTLEMENT_MARKERS):
         return "official"
     if outcome in ("win", "loss"):
