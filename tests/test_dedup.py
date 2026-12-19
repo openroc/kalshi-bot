@@ -159,7 +159,11 @@ def test_the_ssh_backend_asks_the_other_machine(tmp_path):
     assert "mac13" in command
     # The key travels in the remote command, quoted.
     assert "claim_alert.py" in command[-1]
-    assert claim_key("KXETH15M-26DEC191200-00") in command[-1]
+    # The **raw** key travels: the machine that holds the directory builds
+    # the claim name itself.  A key that is hashed here as well would be
+    # hashed twice and the two machines would never see each other.
+    assert "KXETH15M-26DEC191200-00" in command[-1]
+    assert claim_key("KXETH15M-26DEC191200-00") not in command[-1]
 
 
 def test_the_ssh_backend_runs_the_script_in_the_remote_directory():
@@ -231,6 +235,67 @@ def test_the_ssh_backend_fails_open_on_a_broken_answer():
     result = store.claim("KXETH15M-26DEC191200-00")
     assert result.claimed is True
     assert "goes through" in result.reason
+
+
+# --------------------------------------- the two backends against each other
+def _local_runner(command):
+    """Run the "remote" command on this machine - the same script, for real."""
+    import subprocess
+    import shlex
+    import sys
+
+    parts = shlex.split(command[-1])
+    completed = subprocess.run(parts, capture_output=True, text=True, check=False)
+    return completed.returncode, completed.stdout or "", completed.stderr or ""
+
+
+def test_the_two_backends_write_the_same_claim_file(tmp_path):
+    """
+    The ssh backend and the file backend must land on the same claim.
+
+    A key that is hashed on the way to the other machine *and* hashed again
+    there gives two different file names: the two machines would never see
+    each other's claim and every signal would be alerted twice.
+    """
+    from pathlib import Path
+    import sys
+
+    repo = Path(__file__).resolve().parent.parent
+    directory = tmp_path / "claims"
+    script = str(repo / "scripts" / "claim_alert.py")
+
+    ssh_store = SshClaimStore("mac13", str(directory), ttl_s=900, node_id="win",
+                               python=sys.executable, script=script,
+                               runner=_local_runner)
+    assert ssh_store.claim("KXETH15M-26DEC191200-00").claimed is True
+
+    # The machine that holds the directory sees the claim of the other one.
+    local = FileClaimStore(directory, ttl_s=900, node_id="mac13")
+    assert local.claim("KXETH15M-26DEC191200-00").claimed is False
+
+    # Exactly one claim file, named after the key.
+    names = sorted(p.name for p in directory.iterdir())
+    assert names == [claim_key("KXETH15M-26DEC191200-00") + ".claim"]
+
+
+def test_the_file_backend_sees_the_claim_of_the_ssh_backend(tmp_path):
+    """The other way round: the file backend claims, the ssh one stays quiet."""
+    from pathlib import Path
+    import sys
+
+    repo = Path(__file__).resolve().parent.parent
+    directory = tmp_path / "claims"
+    script = str(repo / "scripts" / "claim_alert.py")
+
+    local = FileClaimStore(directory, ttl_s=900, node_id="mac13")
+    assert local.claim("KXETH15M-26DEC191200-00").claimed is True
+
+    ssh_store = SshClaimStore("mac13", str(directory), ttl_s=900, node_id="win",
+                               python=sys.executable, script=script,
+                               runner=_local_runner)
+    result = ssh_store.claim("KXETH15M-26DEC191200-00")
+    assert result.claimed is False
+    assert "already alerted" in result.reason
 
 
 # ---------------------------------------------------------------- the engine

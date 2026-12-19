@@ -253,7 +253,11 @@ class SshClaimStore:
 
     def claim(self, key: str, ttl_s: Optional[int] = None) -> DedupResult:
         ttl = max(int(ttl_s or self.ttl_s), 1)
-        name = claim_key(key)
+        # The **raw** key travels to the other machine: the claim name is
+        # built there, by the very same ``FileClaimStore`` that the machine
+        # holding the directory uses.  Hashing the key here as well would
+        # hash it twice and the two machines would write two different
+        # claim files - they would never see each other.
         remote = " ".join(
             shlex.quote(part)
             for part in (
@@ -262,7 +266,7 @@ class SshClaimStore:
                 "--dir",
                 self.directory,
                 "--key",
-                name,
+                str(key),
                 "--ttl",
                 str(ttl),
                 "--node",
