@@ -27,8 +27,9 @@ fees and without slippage:
 
 The win/loss verdict is usually the bot's *own* reading of the underlying
 price at the close, not Kalshi's official settlement.  On the crypto series
-Kalshi settles against the CF Benchmarks 60s average while the bot watches the
-Pyth spot, so a thin row can disagree with the real result.
+Kalshi settles against the CF Benchmarks 60s average while the bot watches a
+spot price (the Kraken last trade with the ``alt`` driver), so a thin row can
+disagree with the real result.
 
 Rows that were booked from Kalshi's own finalized result say so in their
 ``notes``.  The report keeps the two kinds of win/loss row apart and says
@@ -418,7 +419,8 @@ def format_caveats(summary: Dict[str, Any]) -> List[str]:
             " crypto settles on the CF Benchmarks"
         )
         lines.append(
-            "    60s average, the bot watches the Pyth spot - thin rows can differ"
+            "    60s average, the bot watches a spot price (Kraken last trade)"
+            " - thin rows can differ"
         )
         lines.append(
             "- 'tp' is the bot's own exit at the take-profit price, not a settlement"
@@ -426,7 +428,8 @@ def format_caveats(summary: Dict[str, Any]) -> List[str]:
     else:
         lines.append("- win/loss is the bot's own reading of the price at the close, not")
         lines.append("  Kalshi's official settlement (crypto settles on the CF Benchmarks")
-        lines.append("  60s average, the bot watches the Pyth spot - thin rows can differ)")
+        lines.append("  60s average, the bot watches a spot price (Kraken last trade)"
+                     " - thin rows can differ)")
     return lines
 
 
