@@ -1,7 +1,9 @@
 # Replacing the Pyth feed with public market feeds
 
-Written 2026-12-20, rewritten the same day after the live run. Every number
-in this document was measured on that day; nothing here is a projection.
+Written 2026-12-20, rewritten the same day after the live run, and extended
+the same evening with the replay comparison, the measured cost of the
+quiet-market gate and the recomputed journal counts. Every number in this
+document was measured on that day; nothing here is a projection.
 
 ## What this is, and what it is not
 
@@ -123,10 +125,12 @@ So the "no price update for 90 s" rule was not detecting a broken feed -
 it was detecting a quiet market, and it silenced the alerts of exactly the
 assets that are quiet.
 
-Kraken also has a **heartbeat channel**: it pushes about one message per
-second whether or not anything traded (46 heartbeat messages in 45 seconds
-while BNB and DOGE had three ticker messages between them,
-`win-analysis/kraken_channels.py`). The feed now uses it:
+Kraken also pushes a **heartbeat** on any live subscription: about one
+message per second whether or not anything traded (46 heartbeat messages in
+45 seconds while BNB and DOGE had three ticker messages between them,
+`win-analysis/kraken_channels.py`). The heartbeat cannot be *subscribed* to
+(it is pushed by the server - see the protocol table below), so the feed now
+consumes it:
 
 - the **price** comes from the ticker (the last trade),
 - the **liveness** comes from the heartbeat.
@@ -182,6 +186,47 @@ If the last trade is older than that window, the setup waits
 ("no price update in the last 60s (the market is quiet)") instead of
 deciding on a stale window. This applies to the alternative sources only -
 a replay (which has no feed) and the Pyth feed keep the old behaviour.
+
+### What the gate costs the thin pairs (measured on the live bot)
+
+The gate *defers* a setup, it does not cancel it: the next tick that carries
+a trade inside the window lets the setup run again. The question is how often
+that happens on the pairs that are quiet.
+
+Measured on the live bot (mac13, the process that started 2026-12-20
+09:57:31; log `logs/bot.log.2`, the file that process actually writes). The
+log writes one "watching ..." summary per asset and minute
+(`logging.watch_summary_s` = 60 s), so the counts below are counted over
+those **sampled minutes**, not over the one evaluation per second the loop
+runs:
+
+| Asset | Sampled minutes | dip deferred | momentum deferred | Share of the setup evaluations deferred | Age of the last trade (median / max) |
+|---|---|---|---|---|---|
+| BNB | 20 | 12 | 13 | **62.5 %** | 121 s / 361 s |
+| DOGE | 20 | 5 | 5 | **25.0 %** | 61 s / 121 s |
+| HYPE | 20 | 4 | 4 | **20.0 %** | 60 s / 181 s |
+| BTC | 20 | 0 | 0 | 0 % | - |
+| ETH | 20 | 0 | 0 | 0 % | - |
+| SOL | 20 | 0 | 0 | 0 % | - |
+| XRP | 20 | 0 | 0 | 0 % | - |
+
+The fade setup has no window (`_setup_window` returns 0 for it), so the gate
+never touches it.
+
+Two things follow from this, and only these two:
+
+- the gate does **not** silence the thin pairs. In 8 of the 20 sampled
+  minutes BNB was evaluated normally, and in 15 of 20 for DOGE and HYPE, so a
+  setup on those pairs still fires - it fires on the minutes that have a
+  trade;
+- it does cost the thin pairs a large part of their opportunities. On BNB
+  two thirds of the sampled setup evaluations waited for a tick, on DOGE a
+  quarter and on HYPE a fifth. The four liquid pairs were never deferred:
+  they trade every second.
+
+One afternoon, one configuration, twenty sampled minutes per asset. This
+describes what the gate did in that window; it is not a measurement of what
+it will do.
 
 ### Coinbase was measured as the alternative and not used
 
@@ -323,14 +368,129 @@ contracts have no open contract to alert on (see above).
    pair, the feed stays dead until it is re-subscribed successfully; the
    refusal is aged by its own clock instead of the heartbeat clock.
 
-A fourth defect was found while reviewing the fix, and is described under
-"A quiet market must not fake a signal either" below: comparing a stale
-tick with an older tick can manufacture a dip or a momentum signal.
+A seventh defect was found while reviewing the fix, and is described under
+"A quiet market must not fake a signal either" above: comparing a stale tick
+with an older tick can manufacture a dip or a momentum signal.
 
 ## Measured result (Windows, 2026-12-20)
 
 `python -m k15m.main --mode probe --config config.yaml` with the alt
 driver, through the local proxy: seven of seven assets priced, no errors.
+
+## The live run on mac13 (2026-12-20)
+
+The mac13 bot was restarted on the fixed commit at 09:57:31 and has been
+running since. Its log says what it is feeding on:
+
+```
+09:58:21 INFO k15m.main: the price source is alt: bnb, btc, doge, eth, hype, sol, xrp
+09:57:31 INFO k15m.engine: [no-telegram] Health alert - BNB 15M feed problem:
+           no price update for 90s. Alerts for this asset are paused until data resumes.
+```
+
+The health alert is the **old** process (the one that was replaced); the new
+process starts one line later. From 09:58:21 to the end of the log there is
+**not one** "no price update for 90 s" for a crypto asset any more - the
+heartbeat keeps the feeds alive, and the thin pairs are reported the other
+way round:
+
+```
+socket alive, last trade 60s old (price unchanged)
+```
+
+and, per setup, the quiet-market gate:
+
+```
+[bnb] watching KXBNB15M-26DEC192115-15 | ... | no alert: dip: no price update
+       in the last 60s (the market is quiet) | momentum: no price update in
+       the last 45s (the market is quiet)
+```
+
+The alerts themselves: `logs/alerts.csv` holds one alert since the switch -
+`2026-12-20T10:06:42, hype, dip, KXHYPE15M-26DEC192115-15, entry 8c,
+tp +10c, src=tp_exit`. The journal grew again, which is the point of the
+change, but **one alert is not a sample**. The three Telegram keys of that
+machine are empty (`TELEGRAM_BOT_TOKEN is not set - alerts will only be
+logged locally`), so the alert exists in the log and in the journal and was
+not delivered to a phone.
+
+## The journal counts were recomputed with the new code
+
+The counts of the status document were produced by the old code. They were
+recomputed with the new code from the same journal files and the same
+windows (`win-analysis/ab_counts_new.py`, `win-analysis/c_count_new.py`):
+
+| Window | Snapshot (old code) | Recomputed (new code) | Differences |
+|---|---|---|---|
+| A: `2026-12-16T10:30 .. 2026-12-19T10:30` | 210 | **210** | 0 |
+| B: since `2026-12-15T12:03` | 301 | **301** | 0 |
+| C: the whole history | 455 | **455** | 8 - the *names* of the eight journal files, not one alert |
+
+These are the counts of the **journal** (`setup_stats` / `--mode report`),
+not the counts of a replay. The two must not be mixed.
+
+## The replay comparison: the new code does not change the replay
+
+The question this answers is narrow: **does the new code change what the bot
+would have done on a recorded session?** The recording is a tick log, so the
+replay path is exactly the path that has to stay unchanged - the new
+live-feed logic must not leak into it.
+
+Two clean worktrees were built on mac13, so that neither side could be
+disturbed by the other:
+
+| Worktree | Commit | Code |
+|---|---|---|
+| `/tmp/wt-before` | `3c73b37` | the first free-feed commit, before the fix |
+| `/tmp/wt-after` | `a9c5d90` | the fix that is deployed |
+
+Each side ran with its own `config.yaml` from its own worktree, with the same
+interpreter (`/Users/roc/code/kalshi-alerts/.venv/bin/python`) and a
+`--settings` path that does not exist - so both sides ran on the defaults of
+their own tree and **no settings file was written** (zero on both sides).
+Each side also wrote to a **fresh** logbook name: the logbook appends, so
+reusing an old CSV name mixes the rows of an earlier run into the
+comparison - that happened once and produced a false difference.
+
+The recording is `logs/session.jsonl.20261219-121336`: 4,043,458 lines,
+681 MB. The replay driver reads a whole file into memory and mac13 has
+8 GB, so the recording was replayed in three windows:
+
+| Window | Lines of the recording | Time covered (CST) | Mode | Evaluations | Alerts | sha256 of **both** output CSVs |
+|---|---|---|---|---|---|---|
+| A | 596,368-1,600,000 | 2026-12-15 10:35:36 -> 2026-12-16 12:43:27 (26.1 h) | tick | 91,189 | 100 | `ca6c6380acddb593f9f4cc90fdfae8b13efed33b189df88bde4ca5ce6b3ad5a1` |
+| B | 1,600,001-2,600,000 | 2026-12-16 12:43:27 -> 2026-12-17 14:43:13 (26.0 h) | tick | 91,517 | 98 | `6dd186d29b728b3f2d74d2408c5ac0df1634ac1f5c5fd8ab2cd442398796533a` |
+| C | 1-200,000 | 2026-12-14 18:13:36 -> 2026-12-14 23:54:05 (5.7 h) | legacy | 200,000 | 12 | `21ddcdee936e2d865439c7227fefa9a6dea667e3f6c8d4e63e485b672ae43219` |
+
+For all three windows `cmp` reported the two files to be identical, the
+row-by-row CSV comparison script reported `identical: True`, and the two
+hashes are equal - one hash per window because both sides produce the same
+bytes.
+
+The identical output is not an artefact of a damaged recording, and this was
+checked:
+
+- in windows A and B **every** tick marker carries a price (`px`), so both
+  sides really evaluated the same prices;
+- the replay logs of both sides contain **zero** `NOT exact`, **zero**
+  `ticks without prices` and **zero** `malformed` lines;
+- window C has no tick markers at all - the driver says so ("this recording
+  has no tick markers") and runs it in legacy mode, and both sides did
+  exactly that.
+
+So the change is inert for a replay: the heartbeat handling, the per-symbol
+failure attribution and the quiet-market gate are all in the live-feed path
+and none of them touches a recording. The replay keeps the old semantics on
+purpose (`_tick_in_window` returns True when there is no feed).
+
+Why the windows start where they do: the first 596,289 lines of the
+recording carry tick markers **without** `px` (27,929 ticks, none with a
+price), and everything after that carries `px`. The three windows were cut
+on that boundary and on file-size limits, not on convenience.
+
+What this does **not** show: that the live path is unchanged. The live path
+is precisely what the fix changes, and that is measured by the live run
+above, not by the replay.
 
 ## The setup thresholds were not touched
 
@@ -361,6 +521,20 @@ driver, through the local proxy: seven of seven assets priced, no errors.
   an alert.
 - Crypto only. The metals need the Pyth entitlement (or a paid source),
   not a free one.
+- The live sample is **one alert** (2026-12-20 10:06:42, HYPE dip). The
+  journal is growing again, which is what the change was for, but one alert
+  says nothing about how often the setups fire on the alt source. The
+  Telegram delivery is also still unverified: the token is missing on that
+  machine, so the alert only reached the log and the journal.
+- The quiet-market gate was measured over twenty sampled minutes per asset
+  in one afternoon. The 62.5 % / 25 % / 20 % deferral shares describe that
+  window; they are not a rate that can be extrapolated to another hour of
+  the day.
+- The replay comparison covers **windows** of the recorded session, not the
+  whole 681 MB file (the replay driver reads a file into memory and mac13 has
+  8 GB). Each window was replayed by both commits and compared byte for
+  byte; what is not shown here is that the windows cover every second of the
+  recording.
 
 ## How to switch a machine over
 
