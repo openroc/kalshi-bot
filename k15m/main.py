@@ -24,6 +24,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .alt import build_alt_feeds, describe_sources
 from .config import Config
 from .depth import DEFAULT_DEPTH_CSV, DepthRecorder
 from .dedup import build_dedup
@@ -498,27 +499,57 @@ async def run_live(args: argparse.Namespace) -> int:
     )
 
     async with aiohttp.ClientSession() as session:
-        # ---------------- Pyth feeds ---------------------------------
-        feeds: Dict[str, PythFeed] = {}
+        # ---------------- price feeds --------------------------------
+        # Two drivers: "pyth" reads the Pyth feeds (they need a Pyth API
+        # key and, since 2026-07-31, a paid entitlement for the index
+        # feeds), "alt" reads the same prices from public alternative
+        # markets (see k15m/alt.py and docs/price-source-replacement.md).
+        feeds: Dict[str, Any] = {}
         pyth_cfg = config.section("pyth")
-        transport = str(pyth_cfg.get("transport", "lazer_ws"))
-        api_key = os.getenv("PYTH_API_KEY") or pyth_cfg.get("api_key")
-        for asset in engine.assets:
-            asset_cfg = config.asset(asset)
-            feed = PythFeed(
-                asset=asset,
-                pyth_cfg=asset_cfg.get("pyth", {}) or {},
-                rest_base=str(pyth_cfg.get("hermes_rest", "https://hermes.pyth.network/v2")),
-                stale_after_s=float(pyth_cfg.get("stale_after_s", 90)),
-                rest_poll_interval_s=float(pyth_cfg.get("rest_poll_interval_s", 5)),
-                transport=transport,
-                api_key=api_key,
-                on_price=(lambda a, ts, price: recorder.pyth(a, ts, price)) if recorder else None,
-                history_file=str(Path(args.data_dir) / f"price_{asset}.csv"),
+        source_cfg = config.section("price_source")
+        driver = str(source_cfg.get("driver", "pyth") or "pyth").lower()
+        stale_after_s = float(source_cfg.get("stale_after_s", pyth_cfg.get("stale_after_s", 90)) or 90)
+        if driver == "alt":
+            alt_feeds, _alt_sources = build_alt_feeds(
+                source_cfg,
+                list(engine.assets),
+                stale_after_s=stale_after_s,
+                on_price=None,
+                history_dir=str(args.data_dir),
                 history_max_rows=int(pyth_cfg.get("history_max_rows", 200_000)),
                 history_max_age_s=float(pyth_cfg.get("history_max_age_s", 48 * 3600)),
             )
-            feeds[asset] = feed
+            if recorder is not None:
+                # The recording says which vendor every price came from.
+                names = {asset: feed.source_name for asset, feed in alt_feeds.items()}
+
+                def _record_alt(a: str, ts: float, price: float, _names=names) -> None:
+                    recorder.pyth(a, ts, price, source=_names.get(a))
+
+                for feed in alt_feeds.values():
+                    feed.on_price = _record_alt
+            feeds.update(alt_feeds)
+            log.info("the price source is %s: %s", driver, ", ".join(sorted(feeds)))
+        else:
+            transport = str(pyth_cfg.get("transport", "lazer_ws"))
+            api_key = os.getenv("PYTH_API_KEY") or pyth_cfg.get("api_key")
+            for asset in engine.assets:
+                asset_cfg = config.asset(asset)
+                feed = PythFeed(
+                    asset=asset,
+                    pyth_cfg=asset_cfg.get("pyth", {}) or {},
+                    rest_base=str(pyth_cfg.get("hermes_rest", "https://hermes.pyth.network/v2")),
+                    stale_after_s=float(pyth_cfg.get("stale_after_s", 90)),
+                    rest_poll_interval_s=float(pyth_cfg.get("rest_poll_interval_s", 5)),
+                    transport=transport,
+                    api_key=api_key,
+                    on_price=(lambda a, ts, price: recorder.pyth(a, ts, price)) if recorder else None,
+                    history_file=str(Path(args.data_dir) / f"price_{asset}.csv"),
+                    history_max_rows=int(pyth_cfg.get("history_max_rows", 200_000)),
+                    history_max_age_s=float(pyth_cfg.get("history_max_age_s", 48 * 3600)),
+                )
+                feeds[asset] = feed
+        for asset, feed in feeds.items():
             engine.series[asset] = feed.series
             await feed.start(session)
         engine.feeds = feeds
@@ -784,19 +815,38 @@ async def _probe(args: argparse.Namespace) -> int:
 
     config = Config.load(args.config, settings=None)
     async with aiohttp.ClientSession() as session:
-        for asset in config.asset_names:
-            pyth_cfg = config.section("pyth")
-            feed = PythFeed(
-                asset=asset,
-                pyth_cfg=config.asset(asset).get("pyth", {}) or {},
-                rest_base=str(pyth_cfg.get("hermes_rest", "https://hermes.pyth.network/v2")),
-                transport=str(pyth_cfg.get("transport", "lazer_ws")),
-                api_key=os.getenv("PYTH_API_KEY"),
+        source_cfg = config.section("price_source")
+        driver = str(source_cfg.get("driver", "pyth") or "pyth").lower()
+        if driver == "alt":
+            feeds, _sources = build_alt_feeds(
+                source_cfg,
+                list(config.asset_names),
+                stale_after_s=float(source_cfg.get("stale_after_s", 90) or 90),
             )
-            meta = await feed.resolve_meta(session)
-            print(f"[{asset}] pyth meta: {meta.symbol if meta else None} "
-                  f"hermes={meta.hermes_id[:16] if meta else '-'} "
-                  f"lazer={meta.lazer_id if meta else '-'} expo={meta.exponent if meta else '-'}")
+            print("price source: alt")
+            for line in describe_sources(feeds):
+                print(" ", line)
+            for feed in feeds.values():
+                await feed.start(session)
+            await asyncio.sleep(12)
+            for line in describe_sources(feeds):
+                print(" ", line)
+            for feed in feeds.values():
+                await feed.stop()
+        else:
+            for asset in config.asset_names:
+                pyth_cfg = config.section("pyth")
+                feed = PythFeed(
+                    asset=asset,
+                    pyth_cfg=config.asset(asset).get("pyth", {}) or {},
+                    rest_base=str(pyth_cfg.get("hermes_rest", "https://hermes.pyth.network/v2")),
+                    transport=str(pyth_cfg.get("transport", "lazer_ws")),
+                    api_key=os.getenv("PYTH_API_KEY"),
+                )
+                meta = await feed.resolve_meta(session)
+                print(f"[{asset}] pyth meta: {meta.symbol if meta else None} "
+                      f"hermes={meta.hermes_id[:16] if meta else '-'} "
+                      f"lazer={meta.lazer_id if meta else '-'} expo={meta.exponent if meta else '-'}")
 
         client = KalshiClient(config.section("kalshi"), session)
         for asset in config.asset_names:

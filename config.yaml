@@ -64,6 +64,77 @@ pyth:
   history_max_rows: 200000
   history_max_age_s: 172800
 
+# ---------------------------------------------------------------------
+# The price source.
+#
+# "pyth" reads the Pyth feeds above.  Since 2026-07-31 they need a Pyth
+# API key, and the index/metal feeds need a PAID entitlement ($1,000 a
+# month): a free key is refused with "Not entitled", the Lazer websocket
+# answers HTTP 429 on every exit that was measured, and the public data
+# API (data-api.pyth.network) has been taken down.
+#
+# "alt" reads the same prices from public alternative markets.  It is
+# read-only (websocket market feeds and public REST endpoints - no order
+# endpoint is touched) and it needs no key at all.
+#
+# Which source to use is a machine decision: the driver can be switched in
+# the machine-local overlay (config.local.yaml) without touching this file.
+#
+# The unit matters.  Kalshi settles the crypto series on the CF
+# Benchmarks index (the mean of the sixty one-second values of the last
+# minute) and the metal series on the close of the one-minute Pyth metal
+# index candle.  Measured against that basis (the settlement minute of
+# settled contracts, 2026-12-20):
+#
+#   kraken  XBT/USD    +0.4 bps   <- a source quoted in USD
+#   coinbase BTC-USD   +1.2 bps   <- a source quoted in USD
+#   bybit   BTCUSDT    +8.0 bps   <- a source quoted in USDT
+#   okx     BTC-USDT   +7.6 bps
+#   binance BTCUSDT    +7.5 bps
+#
+# The USDT sources sit about eight basis points above the settlement
+# basis (the USDT/USD basis).  That is why the defaults below are the
+# USD-quoted ones.  See docs/price-source-replacement.md for the whole
+# measurement.
+# ---------------------------------------------------------------------
+price_source:
+  driver: "pyth"          # "pyth" | "alt"
+  # The proxy the market feeds are read through.  Empty means "no proxy";
+  # without one the sources are unreachable from a mainland-China host.
+  # ALT_PROXY / KALSHI_PROXY / HTTPS_PROXY are used when this is empty.
+  proxy: ""
+  # How long a price may be old before the feed counts as dead.
+  stale_after_s: 90
+  # How often the polled (REST) sources are read.
+  poll_interval_s: 2.0
+  # The alternative prices are written to "data/<prefix><asset>.csv".  The
+  # default keeps them apart from the Pyth history ("data/price_<asset>.csv"),
+  # which is the baseline the settlement checks are made against.
+  history_prefix: "alt_"
+  # One entry per asset.  "kind" is the kind of source:
+  #   kraken_ws   - the Kraken websocket ticker (one socket for all assets)
+  #   coinbase_ws - the Coinbase websocket ticker
+  #   rest_json   - a REST endpoint that is polled
+  #
+  # The metals are NOT in the overlay: the metal contracts settle against the
+  # Pyth metal indices (measured: gold -0.01 bps, silver +0.23 bps against
+  # the recorded Pyth history), while the only free gold spot feed that
+  # covers the window is a gold token (PAXG/USDT) that sits about +43 bps
+  # away from that settlement value - far outside the 12-15 bps band the
+  # setups act on.  There is no free silver spot history at all.  So the
+  # metals keep the Pyth feed (or stay silent) instead of being fed a proxy
+  # price.  See docs/price-source-replacement.md.
+  sources:
+    btc:   {kind: "kraken_ws",   symbol: "BTC/USD"}
+    eth:   {kind: "kraken_ws",   symbol: "ETH/USD"}
+    xrp:   {kind: "kraken_ws",   symbol: "XRP/USD"}
+    sol:   {kind: "kraken_ws",   symbol: "SOL/USD"}
+    doge:  {kind: "coinbase_ws", product: "DOGE-USD"}
+    bnb:   {kind: "kraken_ws",   symbol: "BNB/USD"}
+    hype:  {kind: "kraken_ws",   symbol: "HYPE/USD"}
+    # gold:   {kind: "rest_json",  url: "https://api.gold-api.com/price/XAU", path: "price"}
+    # silver: {kind: "rest_json",  url: "https://api.gold-api.com/price/XAG", path: "price"}
+
 telegram:
   enabled: true
   parse_mode: "HTML"

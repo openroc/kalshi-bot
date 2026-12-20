@@ -276,23 +276,33 @@ class Recorder:
         except OSError:
             pass
 
-    def pyth(self, asset: str, ts: float, price: float) -> None:
+    def pyth(self, asset: str, ts: float, price: float, source: Optional[str] = None) -> None:
+        """
+        Record one price tick.
+
+        The event type stays "pyth" so that an old recording still replays:
+        the type names the *kind* of event, not the vendor.  When the price
+        came from another vendor (``source`` is given), the name of that
+        source is written into the "src" field - the recording then says
+        where the price came from instead of pretending it was Pyth.
+        """
         ts = float(ts)
         last = self._last_pyth_ts.get(asset)
         if last is not None and (ts - last) < self.PYTH_MIN_INTERVAL_S:
             return
         self._last_pyth_ts[asset] = ts
-        self.write(
-            {
-                "ts": self._stamp(),
-                "type": "pyth",
-                "asset": asset,
-                "price": float(price),
-                # The publish time is what the live bot puts into the price
-                # series - it must survive the recording unchanged.
-                "price_ts": round(ts, 6),
-            }
-        )
+        event = {
+            "ts": self._stamp(),
+            "type": "pyth",
+            "asset": asset,
+            "price": float(price),
+            # The publish time is what the live bot puts into the price
+            # series - it must survive the recording unchanged.
+            "price_ts": round(ts, 6),
+        }
+        if source:
+            event["src"] = str(source)
+        self.write(event)
 
     def market(self, asset: str, contract: Contract) -> None:
         snapshot = (
