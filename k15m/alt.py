@@ -24,21 +24,39 @@ and the metal series on the close of the one-minute Pyth metal index
 candle.  The value the exchange settled on is public: the market payload of
 a settled contract carries ``expiration_value``.
 
-Measured against that basis (settled BTC contracts, the 60-second
-settlement minute of each; see docs/price-source-replacement.md):
+Measured against that basis (settled contracts of all seven crypto series,
+the 60-second settlement minute of each; see docs/price-source-replacement.md):
 
-    kraken  XBT/USD     +0.36 bps   (scatter 0.93 bps)
-    coinbase BTC-USD    +1.19 bps   (scatter 0.71 bps)
-    bybit   BTCUSDT     +8.02 bps   (scatter 0.86 bps)
-    okx     BTC-USDT    +7.61 bps
-    binance BTCUSDT     +7.51 bps
+    series   kraken (USD)    coinbase (USD)
+    btc        +0.43 bps        +8.06 bps
+    eth        -0.03 bps       +10.72 bps
+    xrp        -1.43 bps       +13.98 bps
+    sol        -0.44 bps       +14.52 bps
+    doge       -2.46 bps       +17.06 bps
+    bnb        -6.28 bps       +10.25 bps
+    hype       -1.85 bps        -3.30 bps
 
-A source quoted in USD sits within about one to two basis points of the
-settlement basis; a source quoted in USDT sits about eight basis points
-above it - the USDT/USD basis, a constant offset that is small but not
-nothing next to the 12-15 bps the setups move.  This module therefore
-prefers USD-quoted sources, and the configuration says which source each
-asset uses.
+    bybit / okx / binance (USDT)   +4 .. +5 bps
+
+A source quoted in USD sits within a few basis points of the settlement
+basis; a source quoted in USDT sits about five to eight basis points above
+it - the USDT/USD basis, a constant offset that is small but not nothing
+next to the 12-15 bps the setups move.
+
+Coinbase is much worse than its own headline number because it often does
+not trade at all in the settlement minute: the candle is then flat and
+quotes an old price (23 of 40 DOGE minutes, 26 of 40 BNB minutes).  Kraken
+is quiet on the thin pairs too, but its old price is still within a few
+basis points of the basis.  This module therefore prefers Kraken.
+
+A quiet market is not a dead feed
+--------------------------------
+The Kraken ticker only pushes a message when a pair trades, and the thin
+pairs can be quiet for minutes.  Kraken also has a heartbeat channel that
+pushes about once a second whether or not anything traded, so the feed can
+tell "the market is quiet" (the price is old, the socket is fine) apart from
+"the feed is dead" (no heartbeat either).  Only the second one may pause
+the alerts.
 
 The metal series are the open question: the settlement is the close of the
 Pyth *metal index* candle, while every free spot source quotes the *spot*
@@ -263,6 +281,18 @@ class AltFeed(PythFeed):
         self.source = source
         #: The name of the source, for the log and the health report.
         self.source_name = str(self.cfg.get("source") or kind)
+        # Liveness of the *socket* (a heartbeat message), separate from the
+        # last *trade* (a price).  A quiet market does not push a trade, but
+        # the socket keeps saying that it is alive - see the module header.
+        self.last_alive_ts = 0.0
+        self._quiet_logged_ts = 0.0
+        #: The state of the subscription of this asset:
+        #:   None - not known yet (the source has not answered),
+        #:   True - the source accepted the subscription,
+        #:   False - the source refused it (this asset will never get a price).
+        self.subscribed: Optional[bool] = None
+        #: When the refusal happened - a refused symbol goes stale from there on.
+        self.refused_ts: float = 0.0
 
     async def start(self, session: aiohttp.ClientSession) -> None:
         """Load the price history and let the source start feeding us."""
@@ -281,6 +311,64 @@ class AltFeed(PythFeed):
     def apply(self, price: float, ts: Optional[float] = None) -> None:
         """Publish one price of this asset."""
         self._apply(float(price), time.time() if ts is None else float(ts))
+        self.last_alive_ts = max(self.last_alive_ts, float(self.last_live_ts))
+
+    def touch(self, ts: Optional[float] = None) -> None:
+        """
+        The socket is alive but the market did not trade.
+
+        Kraken pushes a heartbeat about once a second, whether or not the
+        pair traded.  A quiet pair therefore says nothing about the health of
+        the feed - only the last *trade* is old.  Touching the feed keeps the
+        freshness rule honest ("the feed is dead") without pretending that
+        the price is newer than it is.
+        """
+        now = time.time() if ts is None else float(ts)
+        if self.subscribed is False:
+            # The source refused this symbol: the socket may be perfectly
+            # alive, but this asset is not served by it.  A heartbeat must
+            # not revive it.
+            return
+        self.last_alive_ts = max(self.last_alive_ts, now)
+        self.last_message_ts = now
+        self.connected = True
+        price_age = self.price_age_seconds(now)
+        if price_age is not None and price_age > 60.0 and now - self._quiet_logged_ts > 60.0:
+            self._quiet_logged_ts = now
+            log.info(
+                "[%s] socket alive, last trade %.0fs old (price unchanged)",
+                self.asset,
+                price_age,
+            )
+
+    def price_age_seconds(self, now: Optional[float] = None) -> Optional[float]:
+        """Age of the last *price* (a trade), not of the socket."""
+        if not self.last_live_ts:
+            return None
+        current = now if now is not None else time.time()
+        return max(0.0, current - self.last_live_ts)
+
+    def stale_seconds(self, now: Optional[float] = None) -> Optional[float]:
+        """
+        Age of the last sign of life of the feed.
+
+        For the alternative feeds a heartbeat counts: the socket is alive
+        even when the market is quiet.  Before the first heartbeat the age of
+        the last price is used, so a feed that connects but never heartbeats
+        still goes stale.  A refused subscription ages as well - such an
+        asset never gets a price and must not be revived by heartbeats.
+        """
+        current = now if now is not None else time.time()
+        if self.subscribed is False and self.refused_ts:
+            return max(0.0, current - self.refused_ts)
+        if self.last_alive_ts:
+            # A live price is what the setups need.  A feed that is alive but
+            # empty (the history file may hold an old price) must not pass
+            # for a fresh one, so it stays "no price yet".
+            if not self.last_live_ts:
+                return super().stale_seconds(now)
+            return max(0.0, current - self.last_alive_ts)
+        return super().stale_seconds(now)
 
     def mark_error(self, message: str) -> None:
         """Remember why the last attempt failed (the health report shows it)."""
@@ -349,6 +437,9 @@ class KrakenSource(AltSource):
         #: Kraken symbol -> asset (what the parser looks up)
         self.symbol_to_asset = {symbol: asset for asset, symbol in self.symbols.items()}
         self.ws_url = ws_url
+        #: The symbols the server accepted, and the ones it refused.
+        self.subscribed_symbols: set = set()
+        self.refused_symbols: set = set()
 
     async def run(self) -> None:
         import websockets
@@ -379,7 +470,14 @@ class KrakenSource(AltSource):
                             }
                         )
                     )
+                    # Kraken pushes a heartbeat about once a second as long as
+                    # the socket has an active subscription - there is no
+                    # second subscription for it: asking for the "heartbeat"
+                    # channel is answered with "Symbol(s) not found" (measured
+                    # 2026-12-20).  The heartbeat is what tells "the pair is
+                    # quiet" apart from "the feed is dead" (see AltFeed.touch).
                     self._clear_all()
+                    self._reset_subscriptions()
                     while not self._stopping:
                         raw = await asyncio.wait_for(ws.recv(), timeout=_WS_IDLE_TIMEOUT_S)
                         self._handle(raw)
@@ -400,34 +498,88 @@ class KrakenSource(AltSource):
         if isinstance(message, dict) and message.get("success") is False:
             self._mark_failure(message)
             return
+        if isinstance(message, dict) and message.get("success") is True:
+            self._ack_subscription(message)
+            return
+        if isinstance(message, dict) and message.get("channel") == "heartbeat":
+            # The socket is alive; the pairs may simply not have traded.
+            now = time.time()
+            for feed in self.feeds.values():
+                feed.touch(now)
+            return
         for asset, price, ts in parse_kraken_ticker(message, self.symbol_to_asset):
             feed = self.feeds.get(asset)
             if feed is None:
                 continue
             feed.connected = True
+            # A price is the proof that the subscription works.
+            feed.subscribed = True
+            feed.refused_ts = 0.0
             feed.apply(price, ts)
+
+    def _reset_subscriptions(self) -> None:
+        """Forget the subscription state - this is a new connection."""
+        self.subscribed_symbols = set()
+        self.refused_symbols = set()
+        for feed in self.feeds.values():
+            feed.subscribed = None
+            feed.refused_ts = 0.0
+
+    def _ack_subscription(self, message: Dict[str, Any]) -> None:
+        """
+        Kraken confirms every subscribed symbol with a message of its own.
+
+        The confirmation names the symbol in the result, so a symbol that
+        was accepted can be told apart from one that was refused.
+        """
+        result = message.get("result")
+        if not isinstance(result, dict):
+            return
+        symbol = str(result.get("symbol") or result.get("pair") or "")
+        if not symbol:
+            return
+        self.subscribed_symbols.add(symbol)
+        self.refused_symbols.discard(symbol)
+        asset = self.symbol_to_asset.get(symbol)
+        feed = self.feeds.get(asset) if asset else None
+        if feed is None:
+            return
+        feed.subscribed = True
+        feed.refused_ts = 0.0
+        feed.connected = True
+        if feed.last_error:
+            feed.last_error = None
 
     def _mark_failure(self, message: Dict[str, Any]) -> None:
         """
         A refused subscription only kills the symbol it names.
 
-        Kraken answers one refused symbol with "success": false and names it
-        (an unsupported pair, for example).  Marking every feed would hide
-        the assets that are in fact being served.
+        Kraken answers a refused symbol with "success": false and puts the
+        symbol in the *top level* of the answer ("symbol": "NOPE/USD").
+        A failure that names no symbol at all is not about one of our pairs
+        (asking for the heartbeat channel is answered like that), so it is
+        only logged: marking every feed would hide the assets that are in
+        fact being served.
         """
         text = str(message.get("error") or "")
+        symbol = str(message.get("symbol") or "")
         result = message.get("result")
-        symbol = ""
-        if isinstance(result, dict):
+        if not symbol and isinstance(result, dict):
             symbol = str(result.get("symbol") or result.get("pair") or "")
-        asset = self.symbol_to_asset.get(symbol) if symbol else None
-        if asset is None:
-            self._mark_all(text[:200])
+        if not symbol:
+            log.warning("kraken refused a subscription without naming a symbol: %s", text)
             return
-        feed = self.feeds.get(asset)
-        if feed is not None:
-            feed.mark_error(text[:200])
-            feed.connected = False
+        asset = self.symbol_to_asset.get(symbol)
+        feed = self.feeds.get(asset) if asset else None
+        if feed is None:
+            log.warning("kraken refused %s, which we do not use: %s", symbol, text)
+            return
+        self.refused_symbols.add(symbol)
+        self.subscribed_symbols.discard(symbol)
+        feed.mark_error(text[:200])
+        feed.connected = False
+        feed.subscribed = False
+        feed.refused_ts = time.time()
         log.warning("kraken refused %s (%s): %s", asset, symbol, text)
 
 
@@ -684,9 +836,12 @@ def describe_sources(feeds: Dict[str, AltFeed]) -> List[str]:
     for asset, feed in sorted(feeds.items()):
         age = feed.stale_seconds()
         age_text = "-" if age is None else f"{age:.0f}s"
+        price_age = feed.price_age_seconds()
+        price_text = "-" if price_age is None else f"{price_age:.0f}s"
         error = feed.last_error or ""
         lines.append(
             f"[{asset}] {feed.source_name} ({feed.kind}) age={age_text}"
+            f" last_trade={price_text}"
             + (f" error={error}" if error else "")
         )
     return lines

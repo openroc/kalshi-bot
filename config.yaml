@@ -79,6 +79,11 @@ pyth:
 #
 # Which source to use is a machine decision: the driver can be switched in
 # the machine-local overlay (config.local.yaml) without touching this file.
+# The default is "alt" - the Pyth path above needs a key the bot does not
+# have and an entitlement it cannot pay for.  The one thing "alt" does not
+# serve is the metals (they have no free source that matches their
+# settlement); they have no open contracts at the moment, and when they
+# come back the metal assets need the "pyth" driver or a metal source.
 #
 # The unit matters.  Kalshi settles the crypto series on the CF
 # Benchmarks index (the mean of the sixty one-second values of the last
@@ -94,11 +99,14 @@ pyth:
 #
 # The USDT sources sit about eight basis points above the settlement
 # basis (the USDT/USD basis).  That is why the defaults below are the
-# USD-quoted ones.  See docs/price-source-replacement.md for the whole
-# measurement.
+# USD-quoted ones.  Over all seven crypto series the Kraken USD quotes sit
+# at -6.28 .. +0.43 bps and the Coinbase ones at -3.30 .. +17.06 bps (Coinbase
+# often has no trade at all in the settlement minute and then quotes an old
+# price), so the defaults are the Kraken ones.  See
+# docs/price-source-replacement.md for the whole measurement.
 # ---------------------------------------------------------------------
 price_source:
-  driver: "pyth"          # "pyth" | "alt"
+  driver: "alt"           # "pyth" | "alt"
   # The proxy the market feeds are read through.  Empty means "no proxy";
   # without one the sources are unreachable from a mainland-China host.
   # ALT_PROXY / KALSHI_PROXY / HTTPS_PROXY are used when this is empty.
@@ -116,6 +124,16 @@ price_source:
   #   coinbase_ws - the Coinbase websocket ticker
   #   rest_json   - a REST endpoint that is polled
   #
+  # Every crypto asset reads from Kraken.  Two measurements decided that
+  # (2026-12-20, docs/price-source-replacement.md):
+  #   * the settlement basis: against the value Kalshi actually settled on,
+  #     the Kraken USD quotes sit at -6.28 .. +0.43 bps per series, while
+  #     Coinbase sits at -3.30 .. +17.06 bps - Coinbase often has no trade at
+  #     all in the settlement minute and then quotes an old price,
+  #   * the liveness: Kraken pushes a heartbeat about once a second whether
+  #     or not a pair traded, so a quiet market no longer looks like a dead
+  #     feed (this is what used to pause the alerts of BNB, DOGE and HYPE).
+  #
   # The metals are NOT in the overlay: the metal contracts settle against the
   # Pyth metal indices (measured: gold -0.01 bps, silver +0.23 bps against
   # the recorded Pyth history), while the only free gold spot feed that
@@ -129,9 +147,17 @@ price_source:
     eth:   {kind: "kraken_ws",   symbol: "ETH/USD"}
     xrp:   {kind: "kraken_ws",   symbol: "XRP/USD"}
     sol:   {kind: "kraken_ws",   symbol: "SOL/USD"}
-    doge:  {kind: "coinbase_ws", product: "DOGE-USD"}
+    doge:  {kind: "kraken_ws",   symbol: "DOGE/USD"}
     bnb:   {kind: "kraken_ws",   symbol: "BNB/USD"}
     hype:  {kind: "kraken_ws",   symbol: "HYPE/USD"}
+    # coinbase (USD as well, but a weaker settlement basis - see above):
+    # btc:   {kind: "coinbase_ws", product: "BTC-USD"}
+    # eth:   {kind: "coinbase_ws", product: "ETH-USD"}
+    # xrp:   {kind: "coinbase_ws", product: "XRP-USD"}
+    # sol:   {kind: "coinbase_ws", product: "SOL-USD"}
+    # doge:  {kind: "coinbase_ws", product: "DOGE-USD"}
+    # bnb:   {kind: "coinbase_ws", product: "BNB-USD"}
+    # hype:  {kind: "coinbase_ws", product: "HYPE-USD"}
     # gold:   {kind: "rest_json",  url: "https://api.gold-api.com/price/XAU", path: "price"}
     # silver: {kind: "rest_json",  url: "https://api.gold-api.com/price/XAG", path: "price"}
 

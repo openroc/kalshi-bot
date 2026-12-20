@@ -189,6 +189,137 @@ def test_a_refused_kraken_symbol_only_kills_that_asset():
     assert feeds["btc"].last_error is None
 
 
+def test_a_refusal_that_names_the_symbol_in_the_top_level_kills_that_asset():
+    """
+    This is the shape Kraken really answers with (measured 2026-12-20).
+
+    The refused pair is in the top level of the answer, not in the result.
+    """
+    feeds, sources = build_alt_feeds(
+        {
+            "sources": {
+                "btc": {"kind": "kraken_ws", "symbol": "BTC/USD"},
+                "doge": {"kind": "kraken_ws", "symbol": "DOGE/USD"},
+            }
+        },
+        ["btc", "doge"],
+    )
+    kraken = [s for s in sources if isinstance(s, KrakenSource)][0]
+    kraken._handle(
+        json.dumps(
+            {
+                "error": "Currency pair not supported NOPE/USD",
+                "method": "subscribe",
+                "success": False,
+                "symbol": "DOGE/USD",
+            }
+        )
+    )
+    assert feeds["doge"].last_error
+    assert feeds["doge"].connected is False
+    assert feeds["doge"].subscribed is False
+    assert feeds["btc"].last_error is None
+    assert feeds["btc"].subscribed is not False
+
+
+def test_a_refusal_without_a_symbol_kills_nothing():
+    """
+    A failure that names no pair is not about one of our assets.
+
+    Asking for the (non-existing) heartbeat channel is answered like this,
+    and marking every feed would silence a socket that works perfectly.
+    """
+    feeds, sources = build_alt_feeds(
+        {"sources": {"btc": {"kind": "kraken_ws", "symbol": "BTC/USD"}}}, ["btc"]
+    )
+    kraken = [s for s in sources if isinstance(s, KrakenSource)][0]
+    feed = feeds["btc"]
+    feed.apply(47000.0, 1000.0)
+    feed.connected = True
+
+    kraken._handle(
+        json.dumps(
+            {
+                "error": "Symbol(s) not found",
+                "method": "subscribe",
+                "success": False,
+            }
+        )
+    )
+    assert feed.last_error is None
+    assert feed.connected is True
+    assert feed.subscribed is not False
+
+
+def test_a_heartbeat_does_not_revive_a_refused_symbol():
+    """The socket may be alive while one of its symbols is not served."""
+    feeds, sources = build_alt_feeds(
+        {
+            "sources": {
+                "btc": {"kind": "kraken_ws", "symbol": "BTC/USD"},
+                "doge": {"kind": "kraken_ws", "symbol": "DOGE/USD"},
+            }
+        },
+        ["btc", "doge"],
+    )
+    kraken = [s for s in sources if isinstance(s, KrakenSource)][0]
+    feeds["btc"].apply(47000.0, 1000.0)
+    feeds["btc"].connected = True
+    feeds["doge"].apply(0.12, 1000.0)
+    feeds["doge"].connected = True
+
+    kraken._handle(
+        json.dumps(
+            {
+                "error": "Currency pair not supported DOGE/USD",
+                "method": "subscribe",
+                "success": False,
+                "symbol": "DOGE/USD",
+            }
+        )
+    )
+    refused_at = feeds["doge"].refused_ts
+    assert refused_at > 0
+
+    # The heartbeat keeps coming - the other asset stays alive ...
+    refused_age = feeds["doge"].stale_seconds()
+    assert refused_age is not None
+    kraken._handle(json.dumps({"channel": "heartbeat"}))
+    assert feeds["btc"].stale_seconds() is not None
+    assert feeds["btc"].stale_seconds() < 5.0
+    assert feeds["btc"].connected is True
+    # ... but the refused asset does not come back to life: the heartbeat
+    # does not reset the refusal, so the asset keeps ageing.
+    assert feeds["doge"].connected is False
+    assert feeds["doge"].stale_seconds() >= refused_age
+    assert feeds["doge"].subscribed is False
+    assert feeds["btc"].subscribed is not False
+
+
+def test_the_subscription_is_acknowledged_per_symbol():
+    """Kraken confirms every symbol with a message of its own."""
+    feeds, sources = build_alt_feeds(
+        {"sources": {"btc": {"kind": "kraken_ws", "symbol": "BTC/USD"}}}, ["btc"]
+    )
+    kraken = [s for s in sources if isinstance(s, KrakenSource)][0]
+    kraken._handle(
+        json.dumps(
+            {
+                "method": "subscribe",
+                "result": {
+                    "channel": "ticker",
+                    "event_trigger": "trades",
+                    "snapshot": True,
+                    "symbol": "BTC/USD",
+                },
+                "success": True,
+            }
+        )
+    )
+    assert feeds["btc"].subscribed is True
+    assert "BTC/USD" in kraken.subscribed_symbols
+
+
 def test_the_alternative_prices_go_into_their_own_history_file(tmp_path: Path):
     """The Pyth history is the settlement baseline - the two must not mix."""
     feeds, _sources = build_alt_feeds(
@@ -226,15 +357,21 @@ def test_the_shipped_configuration_covers_the_seven_crypto_assets_only():
         Path(__file__).resolve().parents[1] / "config.yaml", use_local_overlay=False
     )
     source_cfg = config.section("price_source")
-    assert source_cfg.get("driver") == "pyth"
+    assert source_cfg.get("driver") == "alt"
     sources = source_cfg.get("sources") or {}
     assert set(sources) == {"btc", "eth", "xrp", "sol", "doge", "bnb", "hype"}
     assert "gold" not in sources and "silver" not in sources
 
     feeds, sources_built = build_alt_feeds(source_cfg, sorted(sources))
     assert set(feeds) == set(sources)
+    # Every crypto asset reads from Kraken: its USD quotes sit closest to
+    # the settlement basis and its heartbeat keeps a quiet market from
+    # looking like a dead feed.
     assert len([s for s in sources_built if isinstance(s, KrakenSource)]) == 1
-    assert len([s for s in sources_built if isinstance(s, CoinbaseSource)]) == 1
+    assert len([s for s in sources_built if isinstance(s, CoinbaseSource)]) == 0
+    kraken = [s for s in sources_built if isinstance(s, KrakenSource)][0]
+    assert set(kraken.symbols) == {"btc", "eth", "xrp", "sol", "doge", "bnb", "hype"}
+    assert kraken.symbols["doge"] == "DOGE/USD"
 
 
 # --------------------------------------------------------------- the feed
@@ -268,6 +405,80 @@ def test_describe_sources_names_the_source_and_its_age():
     line = describe_sources({"btc": feed})[0]
     assert "kraken" in line
     assert "age=" in line
+    assert "last_trade=" in line
+
+
+# ------------------------------------------------------- the heartbeat
+def test_a_heartbeat_keeps_a_quiet_market_alive():
+    """
+    A pair that does not trade must not look like a dead feed.
+
+    Kraken pushes a heartbeat about once a second whether or not the pair
+    traded, so the feed stays fresh while the price itself stays old.
+    """
+    feed = AltFeed(asset="bnb", kind="kraken_ws", cfg={}, stale_after_s=90.0)
+    feed.apply(453.1, 1000.0)
+    assert feed.is_stale(now=1100.0) is True   # no heartbeat yet
+
+    feed.touch(1100.0)
+    assert feed.is_stale(now=1100.0) is False
+    assert feed.is_stale(now=1150.0) is False   # the socket is alive
+    # ... but the price is still as old as the last trade.
+    assert feed.price_age_seconds(now=1150.0) == pytest.approx(150.0)
+    assert feed.series.last_price() == 453.1   # the heartbeat changed nothing
+
+
+def test_a_heartbeat_does_not_publish_a_price():
+    seen = []
+    feed = AltFeed(
+        asset="bnb",
+        kind="kraken_ws",
+        cfg={},
+        on_price=lambda asset, ts, price: seen.append((asset, ts, price)),
+    )
+    feed.touch(1000.0)
+    assert seen == []
+    assert feed.series.last_price() is None
+
+
+def test_the_kraken_source_turns_a_heartbeat_into_a_touch():
+    feeds, sources = build_alt_feeds(
+        {"sources": {"btc": {"kind": "kraken_ws", "symbol": "BTC/USD"}}}, ["btc"]
+    )
+    kraken = [s for s in sources if isinstance(s, KrakenSource)][0]
+    feed = feeds["btc"]
+    feed.apply(47000.0, 1000.0)
+
+    kraken._handle(json.dumps({"channel": "heartbeat"}))
+    # The socket is alive: the feed does not go stale.
+    assert feed.stale_seconds() is not None
+    assert feed.stale_seconds() < 5.0
+    # The price is untouched.
+    assert feed.series.last_price() == 47000.0
+
+
+def test_the_kraken_source_still_reads_the_ticker():
+    feeds, sources = build_alt_feeds(
+        {"sources": {"btc": {"kind": "kraken_ws", "symbol": "BTC/USD"}}}, ["btc"]
+    )
+    kraken = [s for s in sources if isinstance(s, KrakenSource)][0]
+    feed = feeds["btc"]
+    kraken._handle(
+        json.dumps(
+            {
+                "channel": "ticker",
+                "type": "update",
+                "data": [
+                    {
+                        "symbol": "BTC/USD",
+                        "last": 47000.5,
+                        "timestamp": "2026-12-20T00:21:06.065178Z",
+                    }
+                ],
+            }
+        )
+    )
+    assert feed.series.last_price() == 47000.5
 
 
 # --------------------------------------------------------------- recording

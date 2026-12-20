@@ -1162,6 +1162,56 @@ class Engine:
                 return True
         return False
 
+    # -----------------------------------------------------------------
+    # How fresh the prices are
+    # -----------------------------------------------------------------
+    def _feed_age(self, asset: str, series: PriceSeries, now: float) -> Optional[float]:
+        """
+        How long the price feed of this asset has been silent.
+
+        The feed knows when it was last alive.  The alternative sources push
+        a heartbeat about once a second, so a quiet market does not look
+        like a dead feed any more.  Without a feed (a replay) the age of
+        the last price is used - which is what the engine always used.
+        """
+        feed = (self.feeds or {}).get(asset)
+        if feed is not None:
+            age = feed.stale_seconds(now)
+            if age is not None:
+                return age
+        return series.stale_seconds(now)
+
+    def _setup_window(self, settings: Dict[str, Any], setup: str) -> float:
+        """
+        The look-back window of a setup (0 when the setup has none).
+
+        The dip setup measures its bounce over "bounce_window_s", the
+        momentum setup its move over "window_s".
+        """
+        if setup == "dip":
+            return float(settings.get("bounce_window_s", 60) or 0)
+        if setup == "momentum":
+            return float(settings.get("window_s", 45) or 0)
+        return 0.0
+
+    def _tick_in_window(self, asset: str, now: float, window_s: float) -> bool:
+        """
+        Did this asset trade inside the window?
+
+        Only the alternative sources can be quiet: they keep the socket
+        alive while the market does not trade, and a window measured
+        between two old ticks is a move that ended long before the window
+        did.  Every other path (the Pyth feed, a replay) keeps the old
+        behaviour.
+        """
+        feed = (self.feeds or {}).get(asset)
+        if feed is None or not hasattr(feed, "price_age_seconds"):
+            return True
+        age = feed.price_age_seconds(now)
+        if age is None:
+            return False
+        return age <= float(window_s)
+
     def capture_prices(
         self,
         asset: str,
@@ -1265,10 +1315,14 @@ class Engine:
                 )
                 continue
 
-            # ---- never evaluate on a stale price ----------------------
+            # ---- never evaluate on a stale feed -----------------------
             # The health message promises that alerts are paused while the
             # feed is dead, so the decision logic has to honour that too.
-            age = series.stale_seconds(now)
+            # The age of the feed is the age of its last sign of life: the
+            # alternative sources push a heartbeat about once a second, so
+            # a quiet market is not a dead feed any more.  Without a feed
+            # (a replay) the age of the last price is used.
+            age = self._feed_age(asset, series, now)
             if age is None or age > stale_after:
                 self._watch_notes[asset] = (
                     "no price yet" if age is None else f"price feed stale ({age:.0f}s old)"
@@ -1308,6 +1362,19 @@ class Engine:
                 if evaluator is None:
                     continue
 
+                settings = self.effective_settings(asset, setup)
+                # A setup measures a move over a window.  When the market is
+                # quiet the feed stays alive (the heartbeat keeps coming) but
+                # no new trade arrives, and the window would be measured
+                # between two old ticks - a move that ended long before the
+                # window did.  Such a setup waits for a real tick.
+                window = self._setup_window(settings, setup)
+                if window and not self._tick_in_window(asset, now, window):
+                    reasons[setup] = (
+                        f"no price update in the last {window:.0f}s (the market is quiet)"
+                    )
+                    continue
+
                 ctx = SetupContext(
                     asset=asset,
                     now=now,
@@ -1318,7 +1385,7 @@ class Engine:
                     ask_no=contract.ask_for("NO"),
                     minutes_left=contract.minutes_left(now),
                     odds=self.odds[asset],
-                    settings=self.effective_settings(asset, setup),
+                    settings=settings,
                     setup=setup,
                 )
                 candidate = evaluator(ctx)
