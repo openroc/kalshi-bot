@@ -67,17 +67,10 @@ def read_rows(
     direction: Optional[str] = None,
 ) -> List[Dict[str, str]]:
     """All rows of one setup (and optionally one direction), oldest first."""
-    path = Path(logbook)
-    with path.open("r", encoding="utf-8-sig", newline="") as fh:
-        rows = list(csv.DictReader(fh))
-    out = []
-    for row in rows:
-        if (row.get("setup") or "").strip().lower() != setup:
-            continue
-        if direction and (row.get("direction") or "").strip().upper() != direction.upper():
-            continue
-        out.append(row)
-    return out
+    from .primitives import filter_setup_rows, read_journal_rows
+
+    rows = read_journal_rows(logbook, missing_ok=False, ignore_errors=False)
+    return filter_setup_rows(rows, setup, direction)
 
 
 def official_pnl_cents(

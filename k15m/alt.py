@@ -67,10 +67,10 @@ Interface
 ---------
 The engine expects a price feed to answer four things: a price series, the
 age of the last live tick, an error message and the uptime.  ``AltFeed``
-provides them, and it reuses the history/staleness machinery of
-``PythFeed`` (the price history file, the startup grace, the "a fresh
-price clears the error state" rule) so that the two drivers behave the
-same way.
+provides them, and it shares the history/staleness machinery with the
+Pyth feed (the price history file, the startup grace, the "a fresh price
+clears the error state" rule) through the common base class
+``k15m.feed.BaseFeed``, so that the two drivers behave the same way.
 """
 
 from __future__ import annotations
@@ -86,7 +86,8 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import aiohttp
 
-from .pyth import PriceCallback, PythFeed
+from .feed import BaseFeed, PriceCallback
+from .primitives import to_float
 
 log = logging.getLogger("k15m.alt")
 
@@ -112,14 +113,7 @@ def _jittered(delay: float, factor: float = _BACKOFF_JITTER) -> float:
 
 def _num(value: Any) -> Optional[float]:
     """Parse a number that may arrive as int, float or numeric string."""
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    try:
-        return float(str(value).strip())
-    except (TypeError, ValueError):
-        return None
+    return to_float(value)
 
 
 def extract_path(payload: Any, path: str) -> Optional[float]:
@@ -245,12 +239,13 @@ def parse_timestamp(message: Any, default: Optional[float] = None) -> float:
 # ---------------------------------------------------------------------
 # The per-asset feed
 # ---------------------------------------------------------------------
-class AltFeed(PythFeed):
+class AltFeed(BaseFeed):
     """
     One asset, fed by an alternative source.
 
-    It reuses the Pyth feed's price series, price history file, freshness
-    rules and error handling; only the way the price arrives is different.
+    It reuses the shared feed base class (the price series, the price
+    history file, the freshness rules and the error handling); only the
+    way the price arrives is different.
     """
 
     def __init__(
@@ -268,7 +263,6 @@ class AltFeed(PythFeed):
     ) -> None:
         super().__init__(
             asset=asset,
-            pyth_cfg={},
             stale_after_s=stale_after_s,
             on_price=on_price,
             history_file=history_file,
@@ -372,8 +366,7 @@ class AltFeed(PythFeed):
 
     def mark_error(self, message: str) -> None:
         """Remember why the last attempt failed (the health report shows it)."""
-        self.last_error = str(message)
-
+        super().mark_error(message)
 
 # ---------------------------------------------------------------------
 # The sources (one connection can serve several assets)

@@ -63,10 +63,10 @@ CAVEATS = [
 # ----------------------------------------------------------------- journal
 def read_rows(logbook: str | os.PathLike) -> List[Dict[str, str]]:
     """All dip rows of the alert journal, oldest first."""
-    path = Path(logbook)
-    with path.open("r", encoding="utf-8-sig", newline="") as fh:
-        rows = list(csv.DictReader(fh))
-    return [r for r in rows if (r.get("setup") or "").strip().lower() == "dip"]
+    from .primitives import filter_setup_rows, read_journal_rows
+
+    rows = read_journal_rows(logbook, missing_ok=False, ignore_errors=False)
+    return filter_setup_rows(rows, "dip")
 
 
 def hold_pnl_cents(row: Dict[str, str], official_result: Optional[str] = None) -> Optional[int]:

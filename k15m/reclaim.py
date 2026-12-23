@@ -19,7 +19,8 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
-from .archive import parse_ts, read_rows
+from .primitives import parse_ts
+from .primitives import read_journal_rows
 
 # Kalshi quotes the 15 minute contracts in US Eastern Time.
 ET = ZoneInfo("America/New_York")
@@ -73,7 +74,7 @@ def unsettled_rows(path: Any) -> List[Dict[str, str]]:
     win, loss) are done; a row without a ticker cannot be matched back to
     an alert and is skipped.
     """
-    rows = read_rows(path)
+    rows = read_journal_rows(path, ignore_errors=False)
     out: List[Dict[str, str]] = []
     for row in rows:
         outcome = str(row.get("outcome", "") or "").strip().lower()

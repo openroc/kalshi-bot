@@ -402,12 +402,9 @@ def _row_float(value: Any) -> Optional[float]:
 
 def _row_ts(row: Dict[str, str]) -> Optional[float]:
     """The alert time of a journal row."""
-    from .report import parse_ts
+    from .primitives import row_ts
 
-    ts = parse_ts(row.get("alert_ts"))
-    if ts is None:
-        ts = parse_ts(row.get("alert_ts_iso"))
-    return ts
+    return row_ts(row)
 
 
 def _close_ts(row: Dict[str, str], alert_ts: Optional[float]) -> Optional[float]:
@@ -564,9 +561,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     from .config import Config
-    from .report import read_rows
+    from .primitives import read_journal_rows
 
-    rows = read_rows(args.logbook)
+    rows = read_journal_rows(args.logbook)
     if not rows:
         print(f"No rows in {args.logbook} - nothing to replay.")
         return 0

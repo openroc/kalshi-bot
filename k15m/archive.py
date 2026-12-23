@@ -48,53 +48,16 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from k15m.logbook import HEADERS  # noqa: E402
+from k15m.primitives import parse_ts, row_ts  # noqa: E402
+from k15m.primitives import read_journal_rows as _read_journal_rows  # noqa: E402
 
 
 # ----------------------------------------------------------------- helpers
-def parse_ts(value: Any) -> Optional[float]:
-    """
-    Parse a timestamp: epoch seconds (as in the journal) or an ISO string.
-
-    "2026-12-12T17:50", "2026-12-12 17:50:00" and "1797067800" all work.
-    """
-    if value is None:
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-    try:
-        return float(text)
-    except ValueError:
-        pass
-    from datetime import datetime
-
-    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S",
-                "%Y-%m-%d %H:%M", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(text, fmt).timestamp()
-        except ValueError:
-            continue
-        except (OSError, OverflowError):
-            # Windows cannot turn pre-1970 dates into a timestamp.
-            return None
-    return None
-
-
-def row_ts(row: Dict[str, str]) -> Optional[float]:
-    """The alert timestamp of a journal row."""
-    ts = parse_ts(row.get("alert_ts"))
-    if ts is not None:
-        return ts
-    return parse_ts(row.get("alert_ts_iso"))
-
-
 def read_rows(path: str | os.PathLike) -> List[Dict[str, str]]:
     """All rows of a journal (empty list when the file does not exist)."""
-    file_path = Path(path)
-    if not file_path.exists():
-        return []
-    with file_path.open("r", newline="", encoding="utf-8-sig") as fh:
-        return [dict(row) for row in csv.DictReader(fh)]
+    # An unreadable journal is an error here (the archiver must not move
+    # half a journal), so ``ignore_errors`` stays off.
+    return _read_journal_rows(path, ignore_errors=False)
 
 
 def file_digest(path: Path) -> str:

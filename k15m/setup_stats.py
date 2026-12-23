@@ -55,11 +55,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .fees import MODELS, format_cents, format_pct, summarize
+from .primitives import parse_ts
 from .report import (
     SOURCE_KEY,
     filter_rows,
     outcome_of,
-    parse_ts,
     read_journals,
     settlement_source,
 )

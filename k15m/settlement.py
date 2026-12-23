@@ -217,25 +217,13 @@ def parse_ts(value: Any) -> Optional[float]:
     The API writes ISO-8601 ("2026-12-17T05:30:00Z"), older payloads used
     epoch seconds.  A broken value is ``None`` - it never raises, because a
     bad timestamp must not kill the loop.
+
+    This is the *API* dialect (timezone aware); the journal dialect lives
+    in :func:`k15m.primitives.parse_ts`.
     """
-    if value is None or value == "":
-        return None
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    text = str(value).strip()
-    try:
-        return float(text)
-    except ValueError:
-        pass
-    try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.timestamp()
+    from .primitives import parse_api_ts
+
+    return parse_api_ts(value)
 
 
 def settlement_delay_s(market: Optional[Mapping[str, Any]]) -> Optional[float]:

@@ -129,12 +129,9 @@ def _alert_ts_of(row: Dict[str, str]) -> Optional[float]:
     journal does not record when a position was closed, so the day of the
     alert is the only day that survives a restart.
     """
-    from .report import parse_ts
+    from .primitives import row_ts
 
-    ts = parse_ts(row.get("alert_ts"))
-    if ts is None:
-        ts = parse_ts(row.get("alert_ts_iso"))
-    return ts
+    return row_ts(row)
 
 
 def _with_source_marker(notes: Any, source: str) -> str:
@@ -583,9 +580,9 @@ class Engine:
         if self.logbook is None:
             return
         try:
-            from .report import read_rows
+            from .primitives import read_journal_rows
 
-            rows = read_rows(self.logbook.path)
+            rows = read_journal_rows(self.logbook.path)
         except Exception:  # noqa: BLE001 - a broken journal must not stop the bot
             log.warning("could not seed the risk state", exc_info=True)
             return

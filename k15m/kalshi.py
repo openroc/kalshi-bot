@@ -41,6 +41,7 @@ from typing import Any, Dict, List, Optional, Set
 # import time, and that context only picks up SSL_CERT_FILE if the variable
 # is already exported.  See k15m/bootstrap.py for the details.
 from .bootstrap import ensure_ssl_env  # noqa: E402
+from .primitives import parse_retry_after  # noqa: E402  (re-exported)
 
 ensure_ssl_env()
 
@@ -142,34 +143,6 @@ RATE_LIMIT_MAX_DELAY_S = 20.0
 #: The ceiling of the total time one request may spend waiting.  A caller
 #: of ``_get`` must not be blocked for minutes.
 RATE_LIMIT_TOTAL_BUDGET_S = 45.0
-
-
-def parse_retry_after(value: Optional[str]) -> Optional[float]:
-    """
-    Read the ``Retry-After`` header of a 429 answer.
-
-    The header holds either a number of seconds ("5") or an HTTP date
-    ("Wed, 21 Oct 2015 07:28:00 GMT").  Both are read; anything else is
-    ignored (``None``), and the caller falls back to its own backoff.
-    """
-    raw = (value or "").strip()
-    if not raw:
-        return None
-    try:
-        seconds = float(raw)
-    except ValueError:
-        pass
-    else:
-        return max(0.0, seconds)
-    try:
-        when = parsedate_to_datetime(raw)
-    except (TypeError, ValueError):
-        return None
-    if when is None:
-        return None
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    return max(0.0, when.timestamp() - time.time())
 
 
 def _assert_read_only(path: str) -> None:

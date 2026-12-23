@@ -116,9 +116,9 @@ def _cents(value: Optional[float]) -> str:
 
 def read_rows(path: str | Path) -> List[Dict[str, str]]:
     """Read the journal (same helper the P/L report uses)."""
-    from .report import read_rows as _read_rows
+    from .primitives import read_journal_rows
 
-    return _read_rows(path)
+    return read_journal_rows(path)
 
 
 # --------------------------------------------------------------- verdicts
@@ -339,12 +339,9 @@ def depth_samples(
 
 def _row_ts(row: Dict[str, str]) -> Optional[float]:
     """The alert time of a journal row."""
-    from .report import parse_ts
+    from .primitives import row_ts
 
-    ts = parse_ts(row.get("alert_ts"))
-    if ts is None:
-        ts = parse_ts(row.get("alert_ts_iso"))
-    return ts
+    return row_ts(row)
 
 
 def depth_columns(

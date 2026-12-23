@@ -53,6 +53,8 @@ from .logbook import (
     SETTLEMENT_SOURCE_TP_EXIT,
     parse_settlement_source,
 )
+from .primitives import parse_ts
+from .primitives import read_journal_rows as _read_journal_rows
 
 # ---------------------------------------------------------------- reading
 
@@ -69,15 +71,7 @@ def read_rows(path: str | Path) -> List[Dict[str, str]]:
     bot cannot replace the journal is as short as possible.  A missing or
     unreadable file is not an error - the report simply has nothing to show.
     """
-    file_path = Path(path)
-    if not file_path.exists():
-        return []
-    try:
-        with file_path.open("r", newline="", encoding="utf-8-sig") as fh:
-            rows = list(csv.DictReader(fh))
-    except OSError:
-        return []
-    return [dict(row) for row in rows]
+    return _read_journal_rows(path)
 
 
 def read_journals(paths: Sequence[str | Path]) -> List[Dict[str, str]]:
@@ -97,27 +91,8 @@ def read_journals(paths: Sequence[str | Path]) -> List[Dict[str, str]]:
     return merged
 
 
-def parse_ts(value: Any) -> Optional[float]:
-    """Epoch seconds or an ISO timestamp -> epoch seconds."""
-    text = str(value or "").strip()
-    if not text:
-        return None
-    try:
-        return float(text)
-    except ValueError:
-        pass
-    from datetime import datetime
-
-    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S",
-                "%Y-%m-%d %H:%M", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(text, fmt).timestamp()
-        except ValueError:
-            continue
-        except (OSError, OverflowError):
-            # Windows cannot turn pre-1970 dates into a timestamp.
-            return None
-    return None
+#: ``parse_ts`` is re-exported from the shared primitives (layer 0) so that
+#: the report and the engine agree on what a journal timestamp means.
 
 
 def filter_rows(
