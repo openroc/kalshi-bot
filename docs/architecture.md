@@ -47,7 +47,7 @@ Two more couplings were not layer violations but were still wrong:
 * **`alt` → `pyth`.** The Kraken feed imported `PythFeed` from the Pyth
   module. Two independent price sources, one of them defined as a subclass
   of the other, for no reason except that the code had been copied.
-* **`main.py` at 937 lines** did five different jobs: argument parsing, log
+* **`main.py` at 1047 lines** did five different jobs: argument parsing, log
   setup, log rotation, the live run, and the replay/demo/report modes.
 
 There was no import cycle anywhere - the package was tangled, not cyclic.
@@ -173,19 +173,19 @@ The reader keeps two switches so the old differences survive:
 history, the staleness clock, the error marking and the stop flag. `PythFeed`
 and `AltFeed` are now siblings that both derive from it.
 
-This removed the `alt → pyth` coupling and cut `pyth.py` from 683 to 517
-lines. `PriceCallback` is kept as an alias of the base class, so the
+This removed the `alt → pyth` coupling and took 181 lines out of `pyth.py`
+(761 → 580). `PriceCallback` is kept as an alias of the base class, so the
 existing call sites are unchanged.
 
 ### 4.3 `k15m/main.py` split into `main` + `cli` + `live`
 
 | file | lines | job |
 |---|---|---|
-| `main.py` | 70 | the entry point, plus the compatibility re-exports |
-| `cli.py` | 344 | argument parsing, logging setup, log rotation, demo/replay/report modes |
-| `live.py` | 600 | the live run: feeds, Kalshi stream, Telegram, recorders |
+| `main.py` | 84 | the entry point, plus the compatibility re-exports |
+| `cli.py` | 385 | argument parsing, logging setup, log rotation, demo/replay/report modes |
+| `live.py` | 670 | the live run: feeds, Kalshi stream, Telegram, recorders |
 
-`main.py` was 937 lines and did all five of these jobs at once. It is now a
+`main.py` was 1047 lines and did all five of these jobs at once. It is now a
 dispatcher. The old names (`_setup_logging`, `build_parser`, `run_live`,
 `run_replay`, `run_report`, `run_demo`, `_probe`, `_archive_previous_run`,
 `_read_archived_rows`, `_rotate_stale_depth_file`, `_install_stderr_rotation`,
@@ -243,7 +243,7 @@ Current state: 38 modules, 0 cycles, 0 upward crossings.
 
 ## 7. Proving that nothing changed
 
-The refactor had to be invisible to the running bot, so it was checked three
+The refactor had to be invisible to the running bot, so it was checked five
 ways:
 
 1. **The test suite** - 749 tests pass (692 before the refactor, plus the 41
@@ -271,6 +271,15 @@ ways:
    The baseline `5b991b2` is the commit that was HEAD on mac13; it differs
    from the commit the live process is running (`a9c5d90`) only in a
    wording fix in the report, which does not touch a replay.
+4. **The report** - `--mode report` on the live mac13 journal (132 alerts)
+   produces the same 163 lines with the old code and with the new code.
+5. **The entry points** - `python -m k15m.main --help`,
+   `python -m k15m --help`, the demo/replay/report modes and all 18
+   compatibility names listed in 4.3 (`from k15m.main import ...`) work.
+   The moved `parse_ts` was compared with the old `report.parse_ts` on the
+   edge cases (`0`, `0.0`, `""`, `"   "`, `None`, a broken string, a
+   journal timestamp, an epoch as int and as string): same answer in every
+   case.
 
 The live process on mac13 was **not** restarted during the refactor: it kept
 running the old code (`a9c5d90`) throughout, and the refactored code was
