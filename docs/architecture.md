@@ -252,11 +252,27 @@ ways:
    code and by the new code on the same recorded session: 270 fields,
    `IDENTICAL`.
 3. **The replay** - the same recorded sessions replayed with the old code
-   (`5b991b2`) and with the new code produce byte-identical output
-   (see `docs/price-source-replacement.md` for the earlier replay
-   comparison, and the commit message of this refactor for the new one).
+   (`5b991b2`) and with the new code (`5b1361b`) produce byte-identical
+   journals.  Two windows of 150 000 recorded lines each were replayed on
+   mac13, in two clean worktrees (one per commit), never touching the
+   running bot:
 
-The live process on mac13 was **not** restarted during the refactor; it kept
+   | window | recording | lines | alerts | journal sha256 (both sides) |
+   |---|---|---|---|---|
+   | A | `logs/session.jsonl.20261222-130658` (Dec 21 13:22 → Dec 22 13:06) | 150 000 | 25 | `1ab2818d…14a71480` |
+   | B | `logs/session.jsonl` (Dec 22 13:06 → Dec 23 09:40) | 150 000 | 25 | `8b777a67…7966d03d` |
+
+   `cmp` reports the two journals of each window to be identical, byte for
+   byte.  The bot log of each window is identical as well once the
+   `HH:MM:SS` prefix is stripped (the two processes started one second
+   apart); the only other difference is the name of the output file in the
+   last stdout line.
+
+   The baseline `5b991b2` is the commit that was HEAD on mac13; it differs
+   from the commit the live process is running (`a9c5d90`) only in a
+   wording fix in the report, which does not touch a replay.
+
+The live process on mac13 was **not** restarted during the refactor: it kept
 running the old code (`a9c5d90`) throughout, and the refactored code was
 only exercised in replays and in the test suite.
 
